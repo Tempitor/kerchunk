@@ -20,6 +20,46 @@
 
 static kerchunk_core_t *g_core;
 
+/* Repeater-state qualification ([parrot] use_repeater_debounce, default on).
+ * A COR cycle only counts if mod_repeater entered RECEIVING during it
+ * (passed cor_debounce / rekey_debounce). Short COR blips are ignored.
+ * Values match kerchunk_rx_state_name(): 1 = RECEIVING. */
+#define RPTQ_RX_RECEIVING 1
+static int  g_use_rpt_debounce = 1;
+static int  g_rx_state;      /* last mod_repeater state seen */
+static int  g_rx_qualified;  /* RECEIVING seen during this COR cycle */
+static int  g_rx_seen;       /* mod_repeater has reported a state */
+
+static void on_rx_state_change(const kerchevt_t *evt, void *ud)
+{
+    (void)ud;
+    g_rx_seen  = 1;
+    g_rx_state = evt->state.new_state;
+    if (g_rx_state == RPTQ_RX_RECEIVING)
+        g_rx_qualified = 1;
+}
+
+/* Call at COR assert: mod_repeater may already be in RECEIVING. */
+static void begin_rx_qualify(void)
+{
+    g_rx_qualified = (g_rx_state == RPTQ_RX_RECEIVING);
+}
+
+/* Call at COR drop: 1 if this cycle should count; resets the flag. */
+static int take_rx_qualified(void)
+{
+    int q = g_rx_qualified;
+    g_rx_qualified = 0;
+    /* No mod_repeater loaded: nothing to qualify against. */
+    return !g_use_rpt_debounce || !g_rx_seen || q;
+}
+
+static void read_rpt_debounce_cfg(const kerchunk_config_t *cfg)
+{
+    const char *v = kerchunk_config_get(cfg, "parrot", "use_repeater_debounce");
+    g_use_rpt_debounce = !(v && strcmp(v, "off") == 0);
+}
+
 /* Config */
 static int g_enabled       = 1;
 static int g_max_duration_s = 10;
@@ -224,6 +264,7 @@ static void on_parrot_cmd(const kerchevt_t *evt, void *ud)
 static void on_cor_assert(const kerchevt_t *evt, void *ud)
 {
     (void)evt; (void)ud;
+    begin_rx_qualify();
     if (!g_armed) return;
 
     g_armed = 0;
@@ -233,8 +274,22 @@ static void on_cor_assert(const kerchevt_t *evt, void *ud)
 static void on_cor_drop(const kerchevt_t *evt, void *ud)
 {
     (void)evt; (void)ud;
-    if (g_recording)
-        stop_and_playback();
+    int keep = take_rx_qualified();
+    if (!g_recording) return;
+    if (!keep) {
+        /* COR blip filtered by the repeater: throw it away and stay
+         * armed for the real transmission. */
+        g_recording = 0;
+        g_core->audio_tap_unregister(parrot_audio_tap);
+        free(g_buf);
+        g_buf = NULL;
+        g_len = 0;
+        g_armed = 1;
+        g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD,
+                    "COR blip filtered by repeater debounce, still armed");
+        return;
+    }
+    stop_and_playback();
 }
 
 /* ── Module lifecycle ── */
@@ -249,11 +304,13 @@ static int parrot_load(kerchunk_core_t *core)
     core->subscribe(DTMF_EVT_PARROT,    on_parrot_cmd, NULL);
     core->subscribe(KERCHEVT_COR_ASSERT,  on_cor_assert, NULL);
     core->subscribe(KERCHEVT_COR_DROP,    on_cor_drop, NULL);
+    core->subscribe(KERCHEVT_RX_STATE_CHANGE, on_rx_state_change, NULL);
     return 0;
 }
 
 static int parrot_configure(const kerchunk_config_t *cfg)
 {
+    read_rpt_debounce_cfg(cfg);
     const char *v = kerchunk_config_get(cfg, "parrot", "enabled");
     g_enabled = (!v || strcmp(v, "off") != 0);  /* default on */
 
@@ -271,6 +328,7 @@ static int parrot_configure(const kerchunk_config_t *cfg)
 
 static void parrot_unload(void)
 {
+    g_core->unsubscribe(KERCHEVT_RX_STATE_CHANGE, on_rx_state_change);
     if (g_recording) {
         g_recording = 0;
         g_core->audio_tap_unregister(parrot_audio_tap);

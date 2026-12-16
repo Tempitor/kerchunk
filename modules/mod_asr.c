@@ -55,6 +55,18 @@ static int  g_port         = 10300;
 static char g_language[16] = "en";
 static int  g_max_capture_s = 30;
 static int  g_min_duration_ms = 500;
+static int  g_use_rpt_debounce = 1;  /* [asr] use_repeater_debounce */
+
+/* Repeater-state qualification. Capture still starts on raw COR (so the
+ * first second of speech isn't lost to the debounce), but a capture is
+ * only transcribed if mod_repeater actually entered RECEIVING during it.
+ * Raw COR blips that the repeater filtered out (cor_debounce /
+ * rekey_debounce) are discarded instead of being sent to Whisper.
+ * Values match kerchunk_rx_state_name(): 1 = RECEIVING. */
+#define ASR_RX_RECEIVING 1
+static int  g_rx_state;      /* last mod_repeater state seen */
+static int  g_rx_qualified;  /* RECEIVING seen during this COR cycle */
+static int  g_rx_seen;       /* mod_repeater has reported a state */
 
 typedef enum { ASR_MODE_BATCH, ASR_MODE_STREAMING } asr_mode_t;
 static asr_mode_t g_mode = ASR_MODE_BATCH;
@@ -403,11 +415,39 @@ static void on_vcor_drop(const kerchevt_t *evt, void *ud)
 
 /* ── Event handlers ── */
 
+static void on_rx_state_change(const kerchevt_t *evt, void *ud)
+{
+    (void)ud;
+    g_rx_seen  = 1;
+    g_rx_state = evt->state.new_state;
+    if (g_rx_state == ASR_RX_RECEIVING)
+        g_rx_qualified = 1;
+}
+
+/* Returns 1 if the COR cycle that just ended should be transcribed,
+ * and resets the flag for the next cycle. */
+static int take_rx_qualified(void)
+{
+    int q = g_rx_qualified;
+    g_rx_qualified = 0;
+    /* No mod_repeater loaded: nothing to qualify against. */
+    if (!g_use_rpt_debounce || !g_rx_seen)
+        return 1;
+    if (!q)
+        g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD,
+                    "skipping TX filtered by repeater debounce");
+    return q;
+}
+
 static void on_cor_assert(const kerchevt_t *evt, void *ud)
 {
     (void)ud;
     (void)evt;  /* only used by streaming branch (HAVE_LIBWYOMING) */
     if (!g_enabled) return;
+
+    /* mod_repeater may already have moved to RECEIVING on this same
+     * COR_ASSERT (rekey with no debounce) if it was dispatched first. */
+    g_rx_qualified = (g_rx_state == ASR_RX_RECEIVING);
 
     g_caller_id = 0;
 
@@ -456,6 +496,7 @@ static void on_cor_assert(const kerchevt_t *evt, void *ud)
 static void on_cor_drop(const kerchevt_t *evt, void *ud)
 {
     (void)ud;
+    int qualified = take_rx_qualified();
 
     if (g_mode == ASR_MODE_STREAMING) {
 #ifdef HAVE_LIBWYOMING
@@ -468,6 +509,12 @@ static void on_cor_drop(const kerchevt_t *evt, void *ud)
                 wyoming_close(g_stream_conn);
                 g_stream_conn = NULL;
             }
+            return;
+        }
+
+        if (!qualified) {
+            wyoming_close(g_stream_conn);
+            g_stream_conn = NULL;
             return;
         }
 
@@ -506,6 +553,12 @@ static void on_cor_drop(const kerchevt_t *evt, void *ud)
         g_core->audio_tap_unregister(batch_audio_tap);
 
         if (!g_cap_buf || g_cap_len == 0) {
+            free(g_cap_buf);
+            g_cap_buf = NULL;
+            return;
+        }
+
+        if (!qualified) {
             free(g_cap_buf);
             g_cap_buf = NULL;
             return;
@@ -551,6 +604,7 @@ static int asr_load(kerchunk_core_t *core)
     core->subscribe(KERCHEVT_VCOR_ASSERT, on_vcor_assert, NULL);
     core->subscribe(KERCHEVT_VCOR_DROP, on_vcor_drop, NULL);
     core->subscribe(KERCHEVT_CALLER_IDENTIFIED, on_caller_identified, NULL);
+    core->subscribe(KERCHEVT_RX_STATE_CHANGE, on_rx_state_change, NULL);
     return 0;
 }
 
@@ -592,6 +646,12 @@ static int asr_configure(const kerchunk_config_t *cfg)
 
     g_min_duration_ms = kerchunk_config_get_duration_ms(cfg, "asr", "min_duration", 500);
     if (g_min_duration_ms < 0) g_min_duration_ms = 0;
+
+    /* on (default): only transcribe transmissions mod_repeater accepted
+     * (passed cor_debounce / rekey_debounce). Set off if mod_repeater
+     * isn't loaded, or to get the old raw-COR behaviour. */
+    v = kerchunk_config_get(cfg, "asr", "use_repeater_debounce");
+    g_use_rpt_debounce = !(v && strcmp(v, "off") == 0);
 
     if (!g_enabled) {
         g_core->log(KERCHUNK_LOG_INFO, LOG_MOD, "disabled");
@@ -653,10 +713,11 @@ static int asr_configure(const kerchunk_config_t *cfg)
 #endif
 
     g_core->log(KERCHUNK_LOG_INFO, LOG_MOD,
-                "ready: %s:%d lang=%s mode=%s max=%ds min=%dms",
+                "ready: %s:%d lang=%s mode=%s max=%ds min=%dms rpt_debounce=%s",
                 g_host, g_port, g_language,
                 g_mode == ASR_MODE_STREAMING ? "streaming" : "batch",
-                g_max_capture_s, g_min_duration_ms);
+                g_max_capture_s, g_min_duration_ms,
+                g_use_rpt_debounce ? "on" : "off");
     return 0;
 }
 
@@ -700,6 +761,7 @@ static void asr_unload(void)
     g_core->unsubscribe(KERCHEVT_VCOR_ASSERT, on_vcor_assert);
     g_core->unsubscribe(KERCHEVT_VCOR_DROP, on_vcor_drop);
     g_core->unsubscribe(KERCHEVT_CALLER_IDENTIFIED, on_caller_identified);
+    g_core->unsubscribe(KERCHEVT_RX_STATE_CHANGE, on_rx_state_change);
 }
 
 /* ── CLI ── */
@@ -737,6 +799,7 @@ static int cli_asr(int argc, const char **argv, kerchunk_resp_t *r)
     resp_str(r, "language", g_language);
     resp_int(r, "max_capture_s", g_max_capture_s);
     resp_int(r, "min_duration_ms", g_min_duration_ms);
+    resp_bool(r, "use_repeater_debounce", g_use_rpt_debounce);
     resp_bool(r, "capturing", g_mode == ASR_MODE_STREAMING ? (int)g_streaming_active : (int)g_capturing);
     resp_int(r, "transcript_count", g_transcript_count);
 
@@ -762,7 +825,8 @@ usage:
         "              Transcript available instantly on COR drop.\n"
         "              Requires streaming model (Zipformer).\n\n"
         "Config: [asr] enabled, mode, wyoming_host, wyoming_port,\n"
-        "        language, max_capture, min_duration\n");
+        "        language, max_capture, min_duration,\n"
+        "        use_repeater_debounce\n");
     resp_str(r, "error", "usage: asr [history]");
     resp_finish(r);
     return -1;

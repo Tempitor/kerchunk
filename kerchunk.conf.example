@@ -292,6 +292,9 @@ cwid_freq = 800                  ; CW tone frequency (Hz)
 ; Data automatically rolls up from 1-minute to hourly to daily granularity.
 ; ----------------------------------------------------------------------------
 [stats]
+; use_repeater_debounce = on    ; on: ignore COR blips mod_repeater filtered
+;                                ; (never reached RECEIVING via cor_debounce /
+;                                ; rekey_debounce). off = act on every raw COR.
 ; rrd_file = /var/lib/kerchunk/stats.rrd  ; RRD database file (created if missing)
 
 ; ----------------------------------------------------------------------------
@@ -315,6 +318,9 @@ cwid_freq = 800                  ; CW tone frequency (Hz)
 ; through the normal audio path so it appears in TX recordings.
 ; ----------------------------------------------------------------------------
 [courtesy]
+; use_repeater_debounce = on    ; on: ignore COR blips mod_repeater filtered
+;                                ; (never reached RECEIVING via cor_debounce /
+;                                ; rekey_debounce). off = act on every raw COR.
 ; enabled = off                  ; on (default) | off — disable the courtesy beep
 freq = 800                       ; Tone frequency (Hz)
 duration = 100ms                 ; Tone duration
@@ -345,6 +351,9 @@ login_timeout = 30m              ; DTMF login session timeout
 ; DTMF commands: *87# status, *86# record, *85# play, *83# delete, *84# list
 ; ----------------------------------------------------------------------------
 [voicemail]
+; use_repeater_debounce = on    ; on: ignore COR blips mod_repeater filtered
+;                                ; (never reached RECEIVING via cor_debounce /
+;                                ; rekey_debounce). off = act on every raw COR.
 enabled = on                     ; on | off
 voicemail_dir = /var/lib/kerchunk/voicemail
 max_messages = 20                ; Max messages per user
@@ -438,6 +447,9 @@ announce_wind = on               ; Include wind speed/direction
 ; Hard cap: 5 minutes (300s).
 ; ----------------------------------------------------------------------------
 [recording]
+; use_repeater_debounce = on    ; on: ignore COR blips mod_repeater filtered
+;                                ; (never reached RECEIVING via cor_debounce /
+;                                ; rekey_debounce). off = act on every raw COR.
 enabled = on                     ; on | off
 directory = /var/lib/kerchunk/recordings  ; Output directory
 max_duration = 5m                ; Max recording length (5m = 300s)
@@ -470,6 +482,9 @@ timeout = 30m                    ; Auto-deactivate timeout
 ; back so the user can check their audio quality. Max 10 seconds.
 ; ----------------------------------------------------------------------------
 [parrot]
+; use_repeater_debounce = on    ; on: ignore COR blips mod_repeater filtered
+;                                ; (never reached RECEIVING via cor_debounce /
+;                                ; rekey_debounce). off = act on every raw COR.
 ; enabled = on                   ; on | off (default: on)
 max_duration = 10s               ; Max recording length (capped at 30s)
 ; audio_report = on              ; on | off — also SPEAK the audio report
@@ -496,6 +511,9 @@ max_duration = 10s               ; Max recording length (capped at 30s)
 ;         emergency, recording_path
 ; ----------------------------------------------------------------------------
 [cdr]
+; use_repeater_debounce = on    ; on: ignore COR blips mod_repeater filtered
+;                                ; (never reached RECEIVING via cor_debounce /
+;                                ; rekey_debounce). off = act on every raw COR.
 ; enabled = on                   ; on | off (default: on)
 directory = /var/lib/kerchunk/cdr  ; Output directory
 
@@ -556,6 +574,9 @@ directory = /var/lib/kerchunk/cdr  ; Output directory
 ;   wyoming-faster-whisper --uri tcp://0.0.0.0:10300 --model base.en
 ; ----------------------------------------------------------------------------
 [asr]
+; use_repeater_debounce = on    ; on: ignore COR blips mod_repeater filtered
+;                                ; (never reached RECEIVING via cor_debounce /
+;                                ; rekey_debounce). off = act on every raw COR.
 ; enabled = on                   ; on | off
 ; mode = batch                   ; batch (default) | streaming
 ;                                ;   batch: accumulates audio, sends after COR drop

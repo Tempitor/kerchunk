@@ -24,6 +24,46 @@ static uint64_t courtesy_now_us(void)
 
 static kerchunk_core_t *g_core;
 
+/* Repeater-state qualification ([courtesy] use_repeater_debounce, default on).
+ * A COR cycle only counts if mod_repeater entered RECEIVING during it
+ * (passed cor_debounce / rekey_debounce). Short COR blips are ignored.
+ * Values match kerchunk_rx_state_name(): 1 = RECEIVING. */
+#define RPTQ_RX_RECEIVING 1
+static int  g_use_rpt_debounce = 1;
+static int  g_rx_state;      /* last mod_repeater state seen */
+static int  g_rx_qualified;  /* RECEIVING seen during this COR cycle */
+static int  g_rx_seen;       /* mod_repeater has reported a state */
+
+static void on_rx_state_change(const kerchevt_t *evt, void *ud)
+{
+    (void)ud;
+    g_rx_seen  = 1;
+    g_rx_state = evt->state.new_state;
+    if (g_rx_state == RPTQ_RX_RECEIVING)
+        g_rx_qualified = 1;
+}
+
+/* Call at COR assert: mod_repeater may already be in RECEIVING. */
+static void begin_rx_qualify(void)
+{
+    g_rx_qualified = (g_rx_state == RPTQ_RX_RECEIVING);
+}
+
+/* Call at COR drop: 1 if this cycle should count; resets the flag. */
+static int take_rx_qualified(void)
+{
+    int q = g_rx_qualified;
+    g_rx_qualified = 0;
+    /* No mod_repeater loaded: nothing to qualify against. */
+    return !g_use_rpt_debounce || !g_rx_seen || q;
+}
+
+static void read_rpt_debounce_cfg(const kerchunk_config_t *cfg)
+{
+    const char *v = kerchunk_config_get(cfg, "courtesy", "use_repeater_debounce");
+    g_use_rpt_debounce = !(v && strcmp(v, "off") == 0);
+}
+
 static int g_enabled = 1;          /* master enable (default on for compat) */
 
 /* Default courtesy tone: 800 Hz, 100ms */
@@ -54,9 +94,18 @@ static void queue_tone(const char *reason)
     kerchevt_fire(&ae);
 }
 
+static void on_cor_assert(const kerchevt_t *evt, void *ud)
+{
+    (void)evt; (void)ud;
+    begin_rx_qualify();
+}
+
 static void on_cor_drop(const kerchevt_t *evt, void *ud)
 {
     (void)evt; (void)ud;
+    /* No courtesy tone (or announcement event) for a COR blip that the
+     * repeater filtered out — it would key the transmitter for nothing. */
+    if (!take_rx_qualified()) return;
     queue_tone(g_caller_id ? "cor_drop, caller" : "cor_drop");
 }
 
@@ -116,7 +165,9 @@ static void on_caller_cleared(const kerchevt_t *evt, void *ud)
 static int courtesy_load(kerchunk_core_t *core)
 {
     g_core = core;
+    core->subscribe(KERCHEVT_COR_ASSERT, on_cor_assert, NULL);
     core->subscribe(KERCHEVT_COR_DROP, on_cor_drop, NULL);
+    core->subscribe(KERCHEVT_RX_STATE_CHANGE, on_rx_state_change, NULL);
     core->subscribe(KERCHEVT_LINK_RX_DROP, on_link_rx_drop, NULL);
     core->subscribe(KERCHEVT_VCOR_DROP, on_vcor_drop, NULL);
     core->subscribe(KERCHEVT_QUEUE_COMPLETE, on_queue_complete, NULL);
@@ -127,6 +178,7 @@ static int courtesy_load(kerchunk_core_t *core)
 
 static int courtesy_configure(const kerchunk_config_t *cfg)
 {
+    read_rpt_debounce_cfg(cfg);
     const char *en = kerchunk_config_get(cfg, "courtesy", "enabled");
     g_enabled = (!en || strcmp(en, "off") != 0);  /* default on, "off" disables */
 
@@ -144,7 +196,9 @@ static int courtesy_configure(const kerchunk_config_t *cfg)
 
 static void courtesy_unload(void)
 {
+    g_core->unsubscribe(KERCHEVT_COR_ASSERT, on_cor_assert);
     g_core->unsubscribe(KERCHEVT_COR_DROP, on_cor_drop);
+    g_core->unsubscribe(KERCHEVT_RX_STATE_CHANGE, on_rx_state_change);
     g_core->unsubscribe(KERCHEVT_LINK_RX_DROP, on_link_rx_drop);
     g_core->unsubscribe(KERCHEVT_VCOR_DROP, on_vcor_drop);
     g_core->unsubscribe(KERCHEVT_QUEUE_COMPLETE, on_queue_complete);

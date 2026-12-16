@@ -32,6 +32,36 @@ static int  g_enabled = 0;
 static char g_dir[256] = "recordings";
 static int  g_max_duration_s = 300;
 
+/* Repeater-state qualification ([recording] use_repeater_debounce, default on).
+ * Capture still starts on raw COR, but the COR cycle only counts if
+ * mod_repeater entered RECEIVING during it (passed cor_debounce /
+ * rekey_debounce). Short COR blips are discarded. Values match
+ * kerchunk_rx_state_name(): 1 = RECEIVING. */
+#define REC_RX_RECEIVING 1
+static int  g_use_rpt_debounce = 1;
+static int  g_rx_state;      /* last mod_repeater state seen */
+static int  g_rx_qualified;  /* RECEIVING seen during this COR cycle */
+static int  g_rx_seen;       /* mod_repeater has reported a state */
+
+static void on_rx_state_change(const kerchevt_t *evt, void *ud)
+{
+    (void)ud;
+    g_rx_seen  = 1;
+    g_rx_state = evt->state.new_state;
+    if (g_rx_state == REC_RX_RECEIVING)
+        g_rx_qualified = 1;
+}
+
+/* Returns 1 if the COR cycle that just ended should be kept, and
+ * resets the flag for the next cycle. */
+static int take_rx_qualified(void)
+{
+    int q = g_rx_qualified;
+    g_rx_qualified = 0;
+    /* No mod_repeater loaded: nothing to qualify against. */
+    return !g_use_rpt_debounce || !g_rx_seen || q;
+}
+
 /* RX recording state (g_rx_active read by audio thread tap) */
 static atomic_int g_rx_active;
 static int16_t *g_rx_buf;
@@ -278,11 +308,24 @@ static void rx_start(void)
     publish_recorder_snapshot();
 }
 
-static void rx_stop(void)
+static void rx_stop(int keep)
 {
     if (!g_rx_active) return;
     g_rx_active = 0;
     g_core->audio_tap_unregister(rx_audio_tap);
+
+    if (!keep) {
+        g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD,
+                    "discarding RX filtered by repeater debounce (%.2fs)",
+                    (float)g_rx_len / (float)g_core->sample_rate);
+        free(g_rx_buf);
+        g_rx_buf = NULL;
+        g_rx_len = 0;
+        g_rx_caller_id = 0;
+        g_rx_cap = 0;
+        publish_recorder_snapshot();
+        return;
+    }
 
     /* Determine caller username for filename */
     const char *who = "unknown";
@@ -379,14 +422,17 @@ static void on_cor_assert(const kerchevt_t *evt, void *ud)
 {
     (void)evt; (void)ud;
     if (!g_enabled) return;
+    /* mod_repeater may already be in RECEIVING (instant rekey) */
+    g_rx_qualified = (g_rx_state == REC_RX_RECEIVING);
     rx_start();
 }
 
 static void on_cor_drop(const kerchevt_t *evt, void *ud)
 {
     (void)evt; (void)ud;
+    int keep = take_rx_qualified();
     if (!g_enabled) return;
-    rx_stop();
+    rx_stop(keep);
 }
 
 static void on_caller_identified(const kerchevt_t *evt, void *ud)
@@ -466,6 +512,7 @@ static int recorder_load(kerchunk_core_t *core)
     core->subscribe(KERCHEVT_VCOR_DROP,      on_vcor_drop, NULL);
     core->subscribe(KERCHEVT_QUEUE_DRAIN,    on_queue_drain, NULL);
     core->subscribe(KERCHEVT_QUEUE_COMPLETE, on_queue_complete, NULL);
+    core->subscribe(KERCHEVT_RX_STATE_CHANGE, on_rx_state_change, NULL);
     return 0;
 }
 
@@ -483,6 +530,9 @@ static int recorder_configure(const kerchunk_config_t *cfg)
     if (g_max_duration_s > MAX_DURATION_S) g_max_duration_s = MAX_DURATION_S;
     if (g_max_duration_s < 1) g_max_duration_s = 1;
 
+    v = kerchunk_config_get(cfg, "recording", "use_repeater_debounce");
+    g_use_rpt_debounce = !(v && strcmp(v, "off") == 0);
+
     if (g_enabled) {
         if (mkdir(g_dir, 0755) != 0 && errno != EEXIST)
             g_core->log(KERCHUNK_LOG_ERROR, LOG_MOD,
@@ -490,15 +540,16 @@ static int recorder_configure(const kerchunk_config_t *cfg)
     }
 
     g_core->log(KERCHUNK_LOG_INFO, LOG_MOD,
-                "enabled=%d dir=%s max_duration=%ds",
-                g_enabled, g_dir, g_max_duration_s);
+                "enabled=%d dir=%s max_duration=%ds rpt_debounce=%s",
+                g_enabled, g_dir, g_max_duration_s,
+                g_use_rpt_debounce ? "on" : "off");
     publish_recorder_snapshot();
     return 0;
 }
 
 static void recorder_unload(void)
 {
-    rx_stop();
+    rx_stop(!g_use_rpt_debounce || g_rx_qualified);
     tx_stop();
 
     g_core->unsubscribe(KERCHEVT_COR_ASSERT, on_cor_assert);
@@ -508,6 +559,7 @@ static void recorder_unload(void)
     g_core->unsubscribe(KERCHEVT_VCOR_DROP,      on_vcor_drop);
     g_core->unsubscribe(KERCHEVT_QUEUE_DRAIN,    on_queue_drain);
     g_core->unsubscribe(KERCHEVT_QUEUE_COMPLETE, on_queue_complete);
+    g_core->unsubscribe(KERCHEVT_RX_STATE_CHANGE, on_rx_state_change);
 }
 
 /* CLI */
