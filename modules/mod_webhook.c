@@ -49,6 +49,15 @@ static int   g_retry_count   = 2;
 static kerchevt_type_t g_subs[MAX_SUBS];
 static int             g_sub_count;
 
+/* Optional announcement source filter ([webhook] sources = asr,nws,...).
+ * Empty = send every announcement (old behaviour). Only applies to
+ * announcement events; other subscribed events are unaffected. */
+#define MAX_SOURCES     16
+#define SOURCE_NAME_MAX 32
+static char             g_sources[MAX_SOURCES][SOURCE_NAME_MAX];
+static int              g_source_count;
+static uint64_t         g_total_filtered;
+
 /* ── Circular buffer queue ── */
 
 static char             g_queue[QUEUE_SIZE][PAYLOAD_MAX];
@@ -221,10 +230,26 @@ static void *webhook_worker(void *arg)
 
 /* ── Event handler — converts event to JSON and enqueues ── */
 
+static int source_allowed(const char *src)
+{
+    if (g_source_count == 0) return 1;
+    if (!src) src = "";
+    for (int i = 0; i < g_source_count; i++)
+        if (strcmp(g_sources[i], src) == 0)
+            return 1;
+    return 0;
+}
+
 static void on_event(const kerchevt_t *evt, void *ud)
 {
     (void)ud;
     if (!g_enabled || g_worker_tid < 0) return;
+
+    if (evt->type == KERCHEVT_ANNOUNCEMENT &&
+        !source_allowed(evt->announcement.source)) {
+        g_total_filtered++;
+        return;
+    }
 
     char json[PAYLOAD_MAX];
     int jlen = kerchevt_to_json(evt, json, sizeof(json));
@@ -281,6 +306,26 @@ static void subscribe_events(const char *events_str)
     }
 }
 
+static void parse_sources(const char *str)
+{
+    g_source_count = 0;
+    if (!str || !str[0]) return;
+
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%s", str);
+
+    char *saveptr = NULL;
+    for (char *tok = strtok_r(buf, ",", &saveptr);
+         tok && g_source_count < MAX_SOURCES;
+         tok = strtok_r(NULL, ",", &saveptr)) {
+        while (*tok == ' ' || *tok == '\t') tok++;
+        size_t n = strlen(tok);
+        while (n > 0 && (tok[n-1] == ' ' || tok[n-1] == '\t')) tok[--n] = '\0';
+        if (n == 0) continue;
+        snprintf(g_sources[g_source_count++], SOURCE_NAME_MAX, "%s", tok);
+    }
+}
+
 /* ── Stop worker thread safely ── */
 
 static void stop_worker(void)
@@ -331,6 +376,8 @@ static int webhook_configure(const kerchunk_config_t *cfg)
     g_timeout_ms  = kerchunk_config_get_duration_ms(cfg, "webhook", "timeout_ms", 5000);
     g_retry_count = kerchunk_config_get_int(cfg, "webhook", "retry_count", 2);
 
+    parse_sources(kerchunk_config_get(cfg, "webhook", "sources"));
+
     if (!g_enabled) {
         g_core->log(KERCHUNK_LOG_INFO, LOG_MOD, "disabled");
         return 0;
@@ -363,8 +410,9 @@ static int webhook_configure(const kerchunk_config_t *cfg)
     }
 
     g_core->log(KERCHUNK_LOG_INFO, LOG_MOD,
-                "started url=%s events=%d secret=%s timeout=%dms retry=%d",
+                "started url=%s events=%d sources=%s secret=%s timeout=%dms retry=%d",
                 g_url, g_sub_count,
+                g_source_count ? kerchunk_config_get(cfg, "webhook", "sources") : "all",
                 g_secret[0] ? "yes" : "no",
                 g_timeout_ms, g_retry_count);
     return 0;
@@ -403,6 +451,8 @@ static int cli_webhook(int argc, const char **argv, kerchunk_resp_t *r)
     resp_int(r, "timeout_ms", g_timeout_ms);
     resp_int(r, "retry_count", g_retry_count);
     resp_int(r, "subscribed_events", g_sub_count);
+    resp_int(r, "announcement_sources", g_source_count);
+    resp_int64(r, "total_filtered", (int64_t)g_total_filtered);
 
     pthread_mutex_lock(&g_queue_mutex);
     int pending = g_queue_count;
@@ -423,6 +473,19 @@ static int cli_webhook(int argc, const char **argv, kerchunk_resp_t *r)
         snprintf(line, sizeof(line),
                  "Events: %d subscribed, Pending: %d\n",
                  g_sub_count, pending);
+        resp_text_raw(r, line);
+        if (g_source_count) {
+            char srcs[MAX_SOURCES * (SOURCE_NAME_MAX + 1)] = "";
+            for (int i = 0; i < g_source_count; i++) {
+                if (i) strncat(srcs, ",", sizeof(srcs) - strlen(srcs) - 1);
+                strncat(srcs, g_sources[i], sizeof(srcs) - strlen(srcs) - 1);
+            }
+            snprintf(line, sizeof(line),
+                     "Announcement sources: %s (filtered: %llu)\n",
+                     srcs, (unsigned long long)g_total_filtered);
+        } else {
+            snprintf(line, sizeof(line), "Announcement sources: all\n");
+        }
         resp_text_raw(r, line);
         snprintf(line, sizeof(line),
                  "Sent: %llu, Failed: %llu\n",
@@ -453,7 +516,9 @@ usage:
         "    Available events: cor_assert, cor_drop, ptt_assert, ptt_drop,\n"
         "    caller_identified, caller_cleared, announcement,\n"
         "    recording_saved, state_change, shutdown, config_reload\n\n"
-        "Config: [webhook] enabled, url, secret, events,\n"
+        "    sources = asr,nws,...  limits announcement events to those\n"
+        "    sources (empty = all). Other events are not affected.\n\n"
+        "Config: [webhook] enabled, url, secret, events, sources,\n"
         "        timeout_ms, retry_count\n");
     resp_str(r, "error", "usage: webhook [test]");
     resp_finish(r);
