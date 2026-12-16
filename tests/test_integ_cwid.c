@@ -2,7 +2,8 @@
  * test_integ_cwid.c — Integration tests for mod_cwid
  *
  * Tests: timer fires CW ID when idle, defers when busy,
- *        pending clears after send, immediate send on IDLE transition.
+ *        pending clears after send, immediate send on IDLE transition,
+ *        on_call interval measured from the last ID across rekeys.
  */
 
 #include "test_integ_mock.h"
@@ -328,6 +329,95 @@ void test_integ_cwid_module(void)
     test_assert(g_oc_state == OC_IDLE, "state should remain IDLE");
     test_assert(g_mock.buffer_calls == 0, "no CW ID in IDLE");
     test_end();
+
+    /* ── on_call: interval runs from the last ID, not the last rekey ── */
+
+    /* Helper events */
+    kerchevt_t key_up = {
+        .type = KERCHEVT_RX_STATE_CHANGE,
+        .state = { .old_state = 0, .new_state = 1 },
+    };
+    kerchevt_t key_dn = {
+        .type = KERCHEVT_RX_STATE_CHANGE,
+        .state = { .old_state = 1, .new_state = 0 },
+    };
+
+    /* 24. Rekey mid-interval: no pending, one-shot for the remainder */
+    test_begin("cwid: on_call rekey keeps interval clock from last ID");
+    g_mock.receiving = 1;
+    kerchevt_fire(&key_up);               /* IDLE→ACTIVE, pending */
+    g_mock.receiving = 0;
+    g_mock.transmitting = 0;
+    kerchevt_fire(&key_dn);               /* sends initial ID → TAIL */
+    test_assert(g_last_id_ms != 0, "last ID time not recorded");
+    /* Pretend the ID went out 400 s ago (interval is 600 s). */
+    g_last_id_ms = cwid_now_ms() - 400000;
+    g_mock.receiving = 1;
+    kerchevt_fire(&key_up);               /* TAIL→ACTIVE */
+    test_assert(g_oc_state == OC_ACTIVE, "state not ACTIVE");
+    test_assert(g_pending == 0, "pending should not be set mid-interval");
+    {
+        int tid = mock_find_timer(oc_resume_tick);
+        test_assert(tid >= 0, "resume one-shot not armed");
+        int ms = -1, rep = -1;
+        for (int i = 0; i < MOCK_MAX_TIMERS; i++)
+            if (g_mock.timers[i].active && g_mock.timers[i].id == tid) {
+                ms = g_mock.timers[i].ms;
+                rep = g_mock.timers[i].repeat;
+            }
+        test_assert(rep == 0, "resume timer should be one-shot");
+        test_assert(ms > 199000 && ms <= 200000,
+                    "resume timer should cover the remaining ~200 s");
+    }
+    test_assert(mock_find_timer(oc_active_tick) < 0,
+                "full-interval timer should not be armed");
+    test_end();
+
+    /* 25. Resume one-shot fires while busy → pending, then repeating timer */
+    test_begin("cwid: on_call resume tick sets pending and re-arms interval");
+    g_mock.buffer_calls = 0;
+    mock_fire_timer(mock_find_timer(oc_resume_tick));
+    test_assert(g_pending == 1, "pending not set by resume tick while busy");
+    test_assert(g_mock.buffer_calls == 0, "should not ID while receiving");
+    test_assert(mock_find_timer(oc_active_tick) >= 0,
+                "repeating interval timer not re-armed");
+    g_mock.receiving = 0;
+    kerchevt_fire(&key_dn);               /* pending ID goes out in the tail */
+    test_assert(g_mock.buffer_calls >= 1, "pending ID not sent on unkey");
+    test_assert(g_pending == 0, "pending not cleared");
+    test_end();
+
+    /* 26. Rekey after the interval already ran out: ID is overdue */
+    test_begin("cwid: on_call rekey after interval elapsed marks ID overdue");
+    g_last_id_ms = cwid_now_ms() - 700000;
+    g_mock.receiving = 1;
+    kerchevt_fire(&key_up);
+    test_assert(g_pending == 1, "overdue ID not marked pending");
+    test_assert(mock_find_timer(oc_active_tick) >= 0,
+                "repeating interval timer not armed");
+    g_mock.receiving = 0;
+    g_mock.buffer_calls = 0;
+    kerchevt_fire(&key_dn);
+    test_assert(g_mock.buffer_calls >= 1, "overdue ID not sent on unkey");
+    test_end();
+
+    /* 27. Long conversation of short overs still IDs every interval:
+     * 20 overs each 60 s after the previous ID's clock started; the
+     * one that crosses the interval must carry an ID. */
+    test_begin("cwid: on_call long QSO with short gaps still IDs");
+    g_last_id_ms = cwid_now_ms() - 590000;   /* 10 s before due */
+    g_mock.receiving = 1;
+    kerchevt_fire(&key_up);
+    test_assert(g_pending == 0, "not yet due");
+    g_mock.buffer_calls = 0;
+    mock_fire_timer(mock_find_timer(oc_resume_tick));   /* 10 s later */
+    g_mock.receiving = 0;
+    kerchevt_fire(&key_dn);
+    test_assert(g_mock.buffer_calls >= 1,
+                "ID must go out even though every gap < interval");
+    test_end();
+
+    oc_tail_expire(NULL);   /* back to IDLE for clean teardown */
 
     mod_cwid.unload();
     kerchevt_shutdown();
