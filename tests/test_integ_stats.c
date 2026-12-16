@@ -2,7 +2,8 @@
  * test_integ_stats.c — Integration tests for mod_stats
  *
  * Tests: RX/TX time tracking, per-user attribution, queue counting,
- *        persistence via mmap'd RRD, reset.
+ *        persistence via mmap'd RRD, reset, repeater-state
+ *        qualification of COR cycles.
  */
 
 #include "test_integ_mock.h"
@@ -169,6 +170,50 @@ void test_integ_stats(void)
     {
         rrd_user_t *u = kerchunk_rrd_user(g_rrd, 1, NULL);
         test_assert(u && u->longest_ms == 5000, "user longest wrong");
+    }
+    test_end();
+
+    /* 10. Repeater-state qualification (use_repeater_debounce, default on) */
+    test_begin("stats: COR blip the repeater filtered is not counted");
+    {
+        kerchevt_t to_idle = {
+            .type = KERCHEVT_RX_STATE_CHANGE,
+            .state = { .old_state = 0, .new_state = 0 },
+        };
+        kerchevt_fire(&to_idle);              /* mod_repeater is present */
+        uint32_t rx0 = c->rx_count;
+        uint32_t k0  = c->kerchunk_count;
+        sim_cor_cycle(10000000, 10080000, 0); /* 80 ms, never RECEIVING */
+        test_assert(c->rx_count == rx0, "blip counted as RX");
+        test_assert(c->kerchunk_count == k0 + 1, "blip not tallied as kerchunk");
+    }
+    test_end();
+
+    test_begin("stats: COR cycle that reached RECEIVING is counted");
+    {
+        uint32_t rx0 = c->rx_count;
+        kerchevt_t a = { .type = KERCHEVT_COR_ASSERT, .timestamp_us = 20000000 };
+        kerchevt_fire(&a);
+        kerchevt_t rcv = {
+            .type = KERCHEVT_RX_STATE_CHANGE,
+            .state = { .old_state = 0, .new_state = 1 },
+        };
+        kerchevt_fire(&rcv);
+        kerchevt_t dr = { .type = KERCHEVT_COR_DROP, .timestamp_us = 23000000 };
+        kerchevt_fire(&dr);
+        test_assert(c->rx_count == rx0 + 1, "qualified RX not counted");
+    }
+    test_end();
+
+    test_begin("stats: use_repeater_debounce=off counts every COR cycle");
+    {
+        kerchunk_config_set(cfg, "stats", "use_repeater_debounce", "off");
+        read_rpt_debounce_cfg(cfg);
+        uint32_t rx0 = c->rx_count;
+        sim_cor_cycle(30000000, 30080000, 0);
+        test_assert(c->rx_count == rx0 + 1, "blip not counted with option off");
+        kerchunk_config_set(cfg, "stats", "use_repeater_debounce", "on");
+        read_rpt_debounce_cfg(cfg);
     }
     test_end();
 

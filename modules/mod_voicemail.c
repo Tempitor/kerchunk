@@ -28,6 +28,46 @@
 
 static kerchunk_core_t *g_core;
 
+/* Repeater-state qualification ([voicemail] use_repeater_debounce, default on).
+ * A COR cycle only counts if mod_repeater entered RECEIVING during it
+ * (passed cor_debounce / rekey_debounce). Short COR blips are ignored.
+ * Values match kerchunk_rx_state_name(): 1 = RECEIVING. */
+#define RPTQ_RX_RECEIVING 1
+static int  g_use_rpt_debounce = 1;
+static int  g_rx_state;      /* last mod_repeater state seen */
+static int  g_rx_qualified;  /* RECEIVING seen during this COR cycle */
+static int  g_rx_seen;       /* mod_repeater has reported a state */
+
+static void on_rx_state_change(const kerchevt_t *evt, void *ud)
+{
+    (void)ud;
+    g_rx_seen  = 1;
+    g_rx_state = evt->state.new_state;
+    if (g_rx_state == RPTQ_RX_RECEIVING)
+        g_rx_qualified = 1;
+}
+
+/* Call at COR assert: mod_repeater may already be in RECEIVING. */
+static void begin_rx_qualify(void)
+{
+    g_rx_qualified = (g_rx_state == RPTQ_RX_RECEIVING);
+}
+
+/* Call at COR drop: 1 if this cycle should count; resets the flag. */
+static int take_rx_qualified(void)
+{
+    int q = g_rx_qualified;
+    g_rx_qualified = 0;
+    /* No mod_repeater loaded: nothing to qualify against. */
+    return !g_use_rpt_debounce || !g_rx_seen || q;
+}
+
+static void read_rpt_debounce_cfg(const kerchunk_config_t *cfg)
+{
+    const char *v = kerchunk_config_get(cfg, "voicemail", "use_repeater_debounce");
+    g_use_rpt_debounce = !(v && strcmp(v, "off") == 0);
+}
+
 /* Config */
 static char g_vm_dir[256] = "/var/lib/kerchunk/voicemail";
 static int  g_max_messages = 20;
@@ -577,6 +617,7 @@ static void on_caller_identified(const kerchevt_t *evt, void *ud)
 static void on_cor_assert(const kerchevt_t *evt, void *ud)
 {
     (void)evt; (void)ud;
+    begin_rx_qualify();
     if (g_record_armed && !g_recording)
         start_recording_now();
 }
@@ -587,6 +628,30 @@ static void on_cor_drop(const kerchevt_t *evt, void *ud)
     /* Stop recording on COR drop (idempotent — only acts if g_recording).
      * The dial transmission's COR drop is harmless because g_recording is
      * still 0 at that point — we're only armed, not recording. */
+    int keep = take_rx_qualified();
+    if (g_recording && !keep) {
+        /* COR blip filtered by the repeater: discard it and re-arm so
+         * the caller's real transmission is still recorded. */
+        g_recording = 0;
+        g_core->audio_tap_unregister(rec_audio_tap);
+        if (g_rec_timer >= 0) {
+            g_core->timer_cancel(g_rec_timer);
+            g_rec_timer = -1;
+        }
+        free(g_rec_buf);
+        g_rec_buf = NULL;
+        g_rec_len = 0;
+        g_rec_cap = 0;
+        g_record_armed = 1;
+        if (g_arm_timer >= 0)
+            g_core->timer_cancel(g_arm_timer);
+        g_arm_timer = g_core->timer_create(g_arm_timeout_ms, 0,
+                                           arm_timeout, NULL);
+        g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD,
+                    "COR blip filtered by repeater debounce, re-armed");
+        publish_voicemail_snapshot();
+        return;
+    }
     stop_recording();
 }
 
@@ -610,12 +675,14 @@ static int voicemail_load(kerchunk_core_t *core)
     core->subscribe(KERCHEVT_CALLER_IDENTIFIED, on_caller_identified, NULL);
     core->subscribe(KERCHEVT_COR_ASSERT, on_cor_assert, NULL);
     core->subscribe(KERCHEVT_COR_DROP, on_cor_drop, NULL);
+    core->subscribe(KERCHEVT_RX_STATE_CHANGE, on_rx_state_change, NULL);
 
     return 0;
 }
 
 static int voicemail_configure(const kerchunk_config_t *cfg)
 {
+    read_rpt_debounce_cfg(cfg);
     const char *dir = kerchunk_config_get(cfg, "voicemail", "voicemail_dir");
     if (dir)
         snprintf(g_vm_dir, sizeof(g_vm_dir), "%s", dir);
@@ -640,6 +707,7 @@ static int voicemail_configure(const kerchunk_config_t *cfg)
 
 static void voicemail_unload(void)
 {
+    g_core->unsubscribe(KERCHEVT_RX_STATE_CHANGE, on_rx_state_change);
     if (g_core->dtmf_unregister) {
         g_core->dtmf_unregister("87");
         g_core->dtmf_unregister("86");

@@ -23,6 +23,46 @@
 #define LOG_MOD "stats"
 
 static kerchunk_core_t *g_core;
+
+/* Repeater-state qualification ([stats] use_repeater_debounce, default on).
+ * A COR cycle only counts if mod_repeater entered RECEIVING during it
+ * (passed cor_debounce / rekey_debounce). Short COR blips are ignored.
+ * Values match kerchunk_rx_state_name(): 1 = RECEIVING. */
+#define RPTQ_RX_RECEIVING 1
+static int  g_use_rpt_debounce = 1;
+static int  g_rx_state;      /* last mod_repeater state seen */
+static int  g_rx_qualified;  /* RECEIVING seen during this COR cycle */
+static int  g_rx_seen;       /* mod_repeater has reported a state */
+
+static void on_rx_state_change(const kerchevt_t *evt, void *ud)
+{
+    (void)ud;
+    g_rx_seen  = 1;
+    g_rx_state = evt->state.new_state;
+    if (g_rx_state == RPTQ_RX_RECEIVING)
+        g_rx_qualified = 1;
+}
+
+/* Call at COR assert: mod_repeater may already be in RECEIVING. */
+static void begin_rx_qualify(void)
+{
+    g_rx_qualified = (g_rx_state == RPTQ_RX_RECEIVING);
+}
+
+/* Call at COR drop: 1 if this cycle should count; resets the flag. */
+static int take_rx_qualified(void)
+{
+    int q = g_rx_qualified;
+    g_rx_qualified = 0;
+    /* No mod_repeater loaded: nothing to qualify against. */
+    return !g_use_rpt_debounce || !g_rx_seen || q;
+}
+
+static void read_rpt_debounce_cfg(const kerchunk_config_t *cfg)
+{
+    const char *v = kerchunk_config_get(cfg, "stats", "use_repeater_debounce");
+    g_use_rpt_debounce = !(v && strcmp(v, "off") == 0);
+}
 static kerchunk_rrd_t  *g_rrd;
 static char g_rrd_path[256] = "/var/lib/kerchunk/stats.rrd";
 
@@ -107,6 +147,7 @@ static int fmt_ago(char *buf, size_t max, time_t then)
 static void on_cor_assert(const kerchevt_t *evt, void *ud)
 {
     (void)ud;
+    begin_rx_qualify();
     g_cor_active = 1;
     g_cor_start_us = evt->timestamp_us;
     g_current_user_id = 0;
@@ -115,10 +156,21 @@ static void on_cor_assert(const kerchevt_t *evt, void *ud)
 static void on_cor_drop(const kerchevt_t *evt, void *ud)
 {
     (void)ud;
+    int keep = take_rx_qualified();
     if (!g_cor_active) return;
     g_cor_active = 0;
 
     uint32_t dur_ms = (uint32_t)((evt->timestamp_us - g_cor_start_us) / 1000);
+
+    if (!keep) {
+        /* COR blip the repeater filtered out (never reached RECEIVING).
+         * Don't count it as RX traffic, duty cycle or user activity;
+         * just tally it in the "kerchunk" counter so the dashboard
+         * still shows how often the channel is getting blips. */
+        rrd_counters_t *c = kerchunk_rrd_counters(g_rrd);
+        if (c) c->kerchunk_count++;
+        return;
+    }
     duty_add_ms(dur_ms);
 
     /* Record into RRD — handles minute slot, counters, user, kerchunk */
@@ -257,11 +309,13 @@ static int stats_load(kerchunk_core_t *core)
     core->subscribe(KERCHEVT_DTMF_END,          on_dtmf_end, NULL);
     core->subscribe(KERCHEVT_TICK,              on_tick, NULL);
     core->subscribe(KERCHEVT_SHUTDOWN,          on_shutdown, NULL);
+    core->subscribe(KERCHEVT_RX_STATE_CHANGE,   on_rx_state_change, NULL);
     return 0;
 }
 
 static int stats_configure(const kerchunk_config_t *cfg)
 {
+    read_rpt_debounce_cfg(cfg);
     const char *v = kerchunk_config_get(cfg, "stats", "rrd_file");
     if (v) snprintf(g_rrd_path, sizeof(g_rrd_path), "%s", v);
 
@@ -303,6 +357,7 @@ static int stats_configure(const kerchunk_config_t *cfg)
 
 static void stats_unload(void)
 {
+    g_core->unsubscribe(KERCHEVT_RX_STATE_CHANGE,   on_rx_state_change);
     g_core->unsubscribe(KERCHEVT_COR_ASSERT,       on_cor_assert);
     g_core->unsubscribe(KERCHEVT_COR_DROP,          on_cor_drop);
     g_core->unsubscribe(KERCHEVT_PTT_ASSERT,        on_ptt_assert);

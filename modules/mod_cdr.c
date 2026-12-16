@@ -31,6 +31,36 @@ static kerchunk_core_t *g_core;
 static char g_dir[256] = "cdr";
 static int  g_enabled  = 1;
 
+/* Repeater-state qualification ([cdr] use_repeater_debounce, default on).
+ * Capture still starts on raw COR, but the COR cycle only counts if
+ * mod_repeater entered RECEIVING during it (passed cor_debounce /
+ * rekey_debounce). Short COR blips are discarded. Values match
+ * kerchunk_rx_state_name(): 1 = RECEIVING. */
+#define CDR_RX_RECEIVING 1
+static int  g_use_rpt_debounce = 1;
+static int  g_rx_state;      /* last mod_repeater state seen */
+static int  g_rx_qualified;  /* RECEIVING seen during this COR cycle */
+static int  g_rx_seen;       /* mod_repeater has reported a state */
+
+static void on_rx_state_change(const kerchevt_t *evt, void *ud)
+{
+    (void)ud;
+    g_rx_seen  = 1;
+    g_rx_state = evt->state.new_state;
+    if (g_rx_state == CDR_RX_RECEIVING)
+        g_rx_qualified = 1;
+}
+
+/* Returns 1 if the COR cycle that just ended should be kept, and
+ * resets the flag for the next cycle. */
+static int take_rx_qualified(void)
+{
+    int q = g_rx_qualified;
+    g_rx_qualified = 0;
+    /* No mod_repeater loaded: nothing to qualify against. */
+    return !g_use_rpt_debounce || !g_rx_seen || q;
+}
+
 /* Current call state */
 static int      g_in_call;
 static time_t   g_call_start;
@@ -258,6 +288,8 @@ static void on_cor_assert(const kerchevt_t *evt, void *ud)
     (void)evt; (void)ud;
     if (!g_enabled) return;
 
+    /* mod_repeater may already be in RECEIVING (instant rekey) */
+    g_rx_qualified = (g_rx_state == CDR_RX_RECEIVING);
     g_in_call = 1;
     g_call_start = time(NULL);
     /* Don't reset caller ID here — CALLER_IDENTIFIED fires before
@@ -275,6 +307,7 @@ static void on_cor_assert(const kerchevt_t *evt, void *ud)
 static void on_cor_drop(const kerchevt_t *evt, void *ud)
 {
     (void)evt; (void)ud;
+    int keep = take_rx_qualified();
     if (!g_enabled || !g_in_call) return;
 
     /*
@@ -285,7 +318,11 @@ static void on_cor_drop(const kerchevt_t *evt, void *ud)
      * RECORDING_SAVED will have already fired by this point and
      * g_call_recording is populated.
      */
-    write_cdr();
+    if (keep)
+        write_cdr();
+    else
+        g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD,
+                    "skipping CDR for COR blip filtered by repeater debounce");
     g_in_call = 0;
     g_call_user_id = 0;
     g_call_user_name[0] = '\0';
@@ -419,6 +456,7 @@ static int cdr_load(kerchunk_core_t *core)
     core->subscribe(KERCHEVT_CALLER_IDENTIFIED, on_caller_identified, NULL);
     core->subscribe(KERCHEVT_RECORDING_SAVED,   on_recording_saved, NULL);
     core->subscribe(KERCHEVT_ANNOUNCEMENT,     on_announcement, NULL);
+    core->subscribe(KERCHEVT_RX_STATE_CHANGE,  on_rx_state_change, NULL);
     core->audio_tap_register(sq_audio_tap, NULL);
     return 0;
 }
@@ -492,19 +530,23 @@ static int cdr_configure(const kerchunk_config_t *cfg)
     v = kerchunk_config_get(cfg, "cdr", "directory");
     if (v) snprintf(g_dir, sizeof(g_dir), "%s", v);
 
+    v = kerchunk_config_get(cfg, "cdr", "use_repeater_debounce");
+    g_use_rpt_debounce = !(v && strcmp(v, "off") == 0);
+
     if (g_enabled) {
         ensure_dir();
         replay_today_from_csv();
     }
 
-    g_core->log(KERCHUNK_LOG_INFO, LOG_MOD, "enabled=%d dir=%s", g_enabled, g_dir);
+    g_core->log(KERCHUNK_LOG_INFO, LOG_MOD, "enabled=%d dir=%s rpt_debounce=%s",
+                g_enabled, g_dir, g_use_rpt_debounce ? "on" : "off");
     publish_cdr_snapshot();
     return 0;
 }
 
 static void cdr_unload(void)
 {
-    if (g_in_call) write_cdr();
+    if (g_in_call && (!g_use_rpt_debounce || g_rx_qualified)) write_cdr();
 
     g_core->audio_tap_unregister(sq_audio_tap);
     g_core->unsubscribe(KERCHEVT_COR_ASSERT,       on_cor_assert);
@@ -512,6 +554,7 @@ static void cdr_unload(void)
     g_core->unsubscribe(KERCHEVT_CALLER_IDENTIFIED, on_caller_identified);
     g_core->unsubscribe(KERCHEVT_RECORDING_SAVED,   on_recording_saved);
     g_core->unsubscribe(KERCHEVT_ANNOUNCEMENT,     on_announcement);
+    g_core->unsubscribe(KERCHEVT_RX_STATE_CHANGE,  on_rx_state_change);
 }
 
 /* ── CLI ── */
