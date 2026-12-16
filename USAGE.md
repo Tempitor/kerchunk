@@ -763,6 +763,7 @@ All GPIO pins are 3.3V logic. Use a relay board or transistor driver for loads t
 | `ptt_enabled` | `off` | Enable WebSocket push-to-talk |
 | `ptt_max_duration` | `30` | Maximum PTT transmission duration in seconds |
 | `ptt_priority` | `2` | Queue priority for PTT audio |
+| `ptt_key` | (none) | Secret (16-128 chars) for the phone PTT app socket `/ptt/api/audio`; empty = off. See "Phone PTT app" below |
 | `registration_enabled` | `off` | Enable public user self-registration |
 
 #### `[webhook]` -- Webhook Notifications
@@ -1065,6 +1066,22 @@ The PTT page (`/ptt.html`) provides browser-based push-to-talk:
 - Mic audio is captured via AudioWorklet, sent as PCM16 over WebSocket
 - RX audio plays back through the browser when not transmitting
 - Maximum transmit duration is configurable (`ptt_max_duration`, default 30s)
+
+#### Phone PTT app
+
+`/ptt/api/audio` is the same WebSocket as the admin PTT page, for a phone
+app that should not hold the dashboard password. Set `[web] ptt_key` to a
+long random string (for example `openssl rand -hex 24`) and `ptt_enabled = on`.
+
+- The app connects with `Authorization: Bearer <ptt_key>`. Wrong keys count
+  toward the same per-address lockout as dashboard logins, and `admin_acl`
+  applies. `public_only = on` turns it off.
+- The key opens this socket and nothing else. The user still sends
+  `{"cmd":"auth","user":...,"pin":...}` (username + DTMF login PIN) before
+  `ptt_on` is accepted.
+- After login the socket also carries the dashboard's live event feed as
+  text messages (`cor_assert`, `rx_state_change`, `announcement`, the
+  `status` snapshot, and a `caller` snapshot with the current caller's name).
 
 #### Admin Dashboard
 

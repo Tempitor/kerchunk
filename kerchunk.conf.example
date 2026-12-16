@@ -305,6 +305,9 @@ cwid_freq = 800                  ; CW tone frequency (Hz)
 ; ptt_enabled = off              ; Enable WebSocket push-to-talk (admin only)
 ; ptt_max_duration = 30s         ; Max PTT duration
 ; ptt_priority = 2               ; Queue priority for PTT audio
+; ptt_key =                      ; Secret for the phone PTT app (/ptt/api/audio),
+;                                ; 16-128 chars, e.g. `openssl rand -hex 24`. Opens
+;                                ; only that socket; users still log in with PIN.
 ; registration_enabled = off     ; Enable public user self-registration
 ; coverage_png_path = /var/lib/kerchunk/coverage.png  ; where the admin
 ;                                ; coverage planner publishes the map

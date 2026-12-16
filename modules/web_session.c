@@ -264,3 +264,37 @@ void web_throttle_success(web_throttle_t *t, const char *key)
     web_throttle_entry_t *e = throttle_find(t, key);
     if (e) memset(e, 0, sizeof(*e));
 }
+
+int web_bearer_matches(const char *hdr, size_t len, const char *key)
+{
+    if (!hdr || !key) return 0;
+    size_t klen = strlen(key);
+    if (klen < WEB_PTT_KEY_MIN_LEN || klen > WEB_PTT_KEY_MAX_LEN) return 0;
+
+    size_t i = 0;
+    while (i < len && hdr[i] == ' ') i++;
+    static const char scheme[] = "bearer";
+    for (size_t j = 0; j < sizeof(scheme) - 1; j++, i++) {
+        if (i >= len) return 0;
+        char c = hdr[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c != scheme[j]) return 0;
+    }
+    if (i >= len || hdr[i] != ' ') return 0;
+    while (i < len && hdr[i] == ' ') i++;
+
+    size_t end = len;
+    while (end > i && (hdr[end - 1] == ' ' || hdr[end - 1] == '\r' ||
+                       hdr[end - 1] == '\n'))
+        end--;
+    size_t tlen = end - i;
+
+    /* Compare over the configured key's length whatever was sent, so
+     * timing does not reveal how much of the key matched. */
+    unsigned diff = (unsigned)(tlen ^ klen);
+    for (size_t j = 0; j < klen; j++) {
+        char c = (j < tlen) ? hdr[i + j] : 0;
+        diff |= (unsigned)(unsigned char)(c ^ key[j]);
+    }
+    return diff == 0;
+}
