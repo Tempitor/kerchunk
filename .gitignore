@@ -14,6 +14,7 @@ kerchunk-reflectd
 kerchunk-link-probe
 test_kerchunk
 test_web_acl
+test_web_session
 
 # Autotools generated
 /aclocal.m4

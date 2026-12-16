@@ -1028,7 +1028,7 @@ Embedded HTTP/HTTPS server with split public/admin architecture, JSON API, SSE e
 - **Coverage** (`admin/coverage.html`) — GMRS RF coverage planner with terrain analysis
 - **PTT** (`admin/ptt.html`) — WebSocket push-to-talk with mic capture and RX audio playback
 
-Public API routes (`/api/status`, `/api/weather`, `/api/nws`, `/api/audio` WebSocket listen-only, `POST /api/register`) require no authentication and do not expose sensitive data (API keys, etc). Admin API routes (`/admin/api/*`) require HTTP Basic Auth. The public `/api/audio` WebSocket is listen-only; PTT commands are only accepted on `/admin/api/audio`.
+Public API routes (`/api/status`, `/api/weather`, `/api/nws`, `/api/audio` WebSocket listen-only, `POST /api/register`) require no authentication and do not expose sensitive data (API keys, etc). Admin API routes (`/admin/api/*`) require HTTP Basic Auth, or the session cookie from the `/admin/login` form when `session_ttl` is set. The public `/api/audio` WebSocket is listen-only; PTT commands are only accepted on `/admin/api/audio`.
 
 Set `public_only = on` to block all `/admin/` access — for internet-facing deployments where admin is accessed via VPN.
 
@@ -1039,6 +1039,7 @@ Set `public_only = on` to block all `/admin/` access — for internet-facing dep
 | `bind` | string | `127.0.0.1` | Bind address (0.0.0.0 for external) |
 | `auth_user` | string | `admin` | HTTP Basic Auth username for /admin/ |
 | `auth_password` | string | | HTTP Basic Auth password for /admin/ |
+| `session_ttl` | duration | `0` | Cookie login lifetime for /admin/ (e.g. `7d`, max `30d`); `0` = Basic Auth only |
 | `admin_acl` | string | | CIDR list for admin IP restriction (empty = allow all) |
 | `public_only` | on/off | `off` | Block all /admin/ access |
 | `static_dir` | string | | Path to HTML/JS/CSS files |
@@ -1054,7 +1055,7 @@ Config section: `[web]`
 
 Public API: `GET /api/status`, `GET /api/weather`, `GET /api/nws`, `/api/audio` WebSocket (listen-only), `POST /api/register`
 
-Admin API: `GET /admin/api/status` (includes sensitive fields), `GET /admin/api/stats`, `GET /admin/api/users`, `GET /admin/api/groups`, `GET /admin/api/config`, `GET /admin/api/commands`, `GET /admin/api/events` (SSE), `GET /admin/api/sounds` (sound-tree for Play picker), `GET /admin/api/cdr/days`, `GET /admin/api/cdr?date=YYYY-MM-DD`, `GET /admin/api/recording?path=…&download=1` (Range-aware WAV streaming, sandboxed to `recordings_dir`), `/admin/api/audio` WebSocket (PTT), `POST /admin/api/cmd`, `POST /admin/api/config/reload`, CRUD `POST/PUT/DELETE /admin/api/users/{id}`, `POST/PUT/DELETE /admin/api/groups/{id}`
+Admin API: `GET /admin/api/status` (includes sensitive fields), `GET /admin/api/stats`, `GET /admin/api/users`, `GET /admin/api/groups`, `GET /admin/api/config`, `GET /admin/api/commands`, `GET /admin/api/events` (SSE), `GET /admin/api/session` (login mode: cookie or basic), `GET /admin/api/sounds` (sound-tree for Play picker), `GET /admin/api/cdr/days`, `GET /admin/api/cdr?date=YYYY-MM-DD`, `GET /admin/api/recording?path=…&download=1` (Range-aware WAV streaming, sandboxed to `recordings_dir`), `/admin/api/audio` WebSocket (PTT), `POST /admin/api/cmd`, `POST /admin/api/config/reload`, CRUD `POST/PUT/DELETE /admin/api/users/{id}`, `POST/PUT/DELETE /admin/api/groups/{id}`
 
 Admin pages: `/admin/` (dashboard), `/admin/users.html`, `/admin/cdr.html` (historical CDR browser with date picker, filters, inline WAV playback), `/admin/config.html`, `/admin/coverage.html`, `/admin/ptt.html`, `/admin/bulletin.html`
 

@@ -289,7 +289,8 @@ modules_mod_asr_la_LIBADD        = $(LIBWYOMING_LIBS) $(NEMO_LIBS)
 
 # --- web module (mongoose + openssl) ---
 
-modules_mod_web_la_SOURCES       = modules/mod_web.c vendor/mongoose.c
+modules_mod_web_la_SOURCES       = modules/mod_web.c modules/web_session.c \
+				   modules/web_session.h vendor/mongoose.c
 modules_mod_web_la_CFLAGS        = $(MOD_CFLAGS) -Ivendor \
 				   -DMG_TLS=MG_TLS_OPENSSL \
 				   -DMG_ENABLE_LINES=0 \
@@ -365,11 +366,14 @@ endif
 
 # ---------- tests ----------
 
-check_PROGRAMS = test_kerchunk test_web_acl
-TESTS = test_kerchunk test_web_acl tests/test_link.sh
+check_PROGRAMS = test_kerchunk test_web_acl test_web_session
+TESTS = test_kerchunk test_web_acl test_web_session tests/test_link.sh
 
 test_web_acl_SOURCES = tests/test_web_acl.c
 test_web_acl_CFLAGS = -std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra
+
+test_web_session_SOURCES = tests/test_web_session.c modules/web_session.c
+test_web_session_CFLAGS = -std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Imodules
 
 test_kerchunk_SOURCES = \
 	tests/test_main.c \
@@ -460,6 +464,7 @@ kerchunkwebadmin_DATA = \
 	web/admin/bulletin.html \
 	web/admin/cdr.html \
 	web/admin/link.html \
+	web/admin/login.html \
 	web/admin/ptt.html
 
 # Config examples
