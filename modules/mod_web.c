@@ -66,7 +66,7 @@ static void build_cors_headers(void)
 
 static int is_sensitive(const char *key) {
     static const char *sens[] = {"api_key","auth_password",
-                                  "totp_secret","tls_key","google_maps_api_key",
+                                  "totp_secret","tls_key","google_maps_api_key","ptt_key",
                                   NULL};
     for (int i = 0; sens[i]; i++)
         if (strcmp(key, sens[i]) == 0) return 1;
@@ -81,6 +81,9 @@ static int  g_port         = 8080;
 static char g_bind[64]     = "127.0.0.1";
 static char g_auth_user[64]   = "admin";
 static char g_auth_password[128] = "";
+/* [web] ptt_key — secret for the PTT-only client socket (/ptt/api/audio).
+ * Empty = that socket is off. It opens the audio socket and nothing else. */
+static char g_ptt_key[WEB_PTT_KEY_MAX_LEN + 1] = "";
 static int  g_public_only    = 0;
 static char g_static_dir[256] = "";
 static char g_tls_cert[256] = "";
@@ -162,7 +165,8 @@ static atomic_uint     g_ws_ring_r;   /* read index (web thread only) */
 typedef struct {
     uint32_t magic;
     int  authenticated;
-    int  admin;          /* 1 if connected via /admin/api/audio */
+    int  admin;          /* 1 if connected via /admin/api/audio or /ptt/api/audio */
+    int  app;            /* 1 if connected via /ptt/api/audio (PTT key) */
     int  user_id;
     char user_name[32];
     int  ptt_held;
@@ -306,6 +310,9 @@ static void ws_send_json(struct mg_connection *c, const char *fmt, ...)
         mg_ws_send(c, buf, (size_t)n, WEBSOCKET_OP_TEXT);
 }
 
+static void ws_emit_snapshot_burst(struct mg_connection *c);
+static atomic_int g_app_ws_count;   /* /ptt/api/audio sockets (event feed) */
+
 static void ws_handle_auth(struct mg_connection *c, ws_conn_state_t *st,
                            struct mg_ws_message *wm)
 {
@@ -371,9 +378,16 @@ static void ws_handle_auth(struct mg_connection *c, ws_conn_state_t *st,
                 "WS auth: user=%s id=%d", st->user_name, st->user_id);
 
     ws_send_json(c, "{\"ok\":true,\"user\":\"%s\",\"ptt_enabled\":%s,"
-                 "\"sample_rate\":%d,\"frame_samples\":%d}",
+                 "\"sample_rate\":%d,\"frame_samples\":%d,"
+                 "\"max_duration\":%d}",
                  st->user_name, g_ptt_enabled ? "true" : "false",
-                 g_core->sample_rate, g_core->frame_samples);
+                 g_core->sample_rate, g_core->frame_samples,
+                 g_ptt_max_duration_s);
+
+    /* A PTT-key client gets the live event feed once the user is known:
+     * start with the cached snapshots (status, current caller, ...). */
+    if (st->app)
+        ws_emit_snapshot_burst(c);
 
     free(user); free(pin);
 }
@@ -2791,6 +2805,54 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
         }
 
         /* ════════════════════════════════════════════════════════
+         *  /ptt/api/audio -- PTT-only client socket ([web] ptt_key)
+         *
+         *  Authorization: Bearer <ptt_key>. Opens the same audio
+         *  socket as /admin/api/audio, but the user must still log in
+         *  with username + PIN before PTT, and the key grants nothing
+         *  else. Same admin_acl and wrong-key lockout as /admin.
+         * ════════════════════════════════════════════════════════ */
+        if (mg_match(hm->uri, mg_str("/ptt/api/audio"), NULL)) {
+            if (!g_ptt_key[0] || !check_admin_acl(c)) {
+                mg_http_reply(c, 404, "Content-Type: text/plain\r\n",
+                              "Not found\n");
+                goto access_log_done;
+            }
+            if (g_public_only) {
+                mg_http_reply(c, 403, API_HEADERS,
+                              "{\"error\":\"Admin access disabled (public_only mode)\"}");
+                goto access_log_done;
+            }
+            char key[48];
+            client_key(c, key, sizeof(key));
+            time_t now = time(NULL);
+            int wait = web_throttle_check(&g_login_throttle, key, now);
+            if (wait > 0) {
+                send_auth_locked(c, 1, wait);
+                goto access_log_done;
+            }
+            struct mg_str *ah = mg_http_get_header(hm, "Authorization");
+            if (!ah || !web_bearer_matches(ah->buf, ah->len, g_ptt_key)) {
+                int lock = (ah && ah->len) ?
+                    web_throttle_fail(&g_login_throttle, key, now) : 0;
+                if (lock > 0) {
+                    g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
+                                "ptt app: too many wrong keys from %s, locked for %ds",
+                                key, lock);
+                    send_auth_locked(c, 1, lock);
+                } else {
+                    mg_http_reply(c, 401, API_HEADERS,
+                                  "{\"error\":\"Invalid PTT key\"}");
+                }
+                goto access_log_done;
+            }
+            web_throttle_success(&g_login_throttle, key);
+            c->data[1] = 'K';  /* Mark as PTT-app WebSocket */
+            mg_ws_upgrade(c, hm, NULL);
+            goto access_log_done;
+        }
+
+        /* ════════════════════════════════════════════════════════
          *  /admin/... routes -- ACL + Basic Auth
          * ════════════════════════════════════════════════════════ */
         if (mg_match(hm->uri, mg_str("/admin/#"), NULL) ||
@@ -3055,10 +3117,13 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
         ws_conn_state_t *st = calloc(1, sizeof(ws_conn_state_t));
         if (st) {
             st->magic = WS_PTT_MAGIC;
-            st->admin = (c->data[1] == 'A') ? 1 : 0;
+            st->admin = (c->data[1] == 'A' || c->data[1] == 'K') ? 1 : 0;
+            st->app   = (c->data[1] == 'K') ? 1 : 0;
+            if (st->app) atomic_fetch_add(&g_app_ws_count, 1);
             /* Admin WS: mark authenticated (HTTP Basic Auth already passed).
-             * user_id/user_name set later if WS auth command is sent (PTT page). */
-            if (st->admin)
+             * user_id/user_name set later if WS auth command is sent (PTT page).
+             * The PTT-key socket ('K') must still send user + PIN first. */
+            if (c->data[1] == 'A')
                 st->authenticated = 1;
             ws_set_state(c, st);
         }
@@ -3122,8 +3187,15 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
             int plen = (int)(data->len - 1);
             for (struct mg_connection *t = c->mgr->conns; t != NULL; t = t->next) {
                 char tag = t->data[0];
-                if (tag == 'E' || (tag == 'P' && scope == 'P'))
+                if (tag == 'E' || (tag == 'P' && scope == 'P')) {
                     mg_printf(t, "data: %.*s\n\n", plen, payload);
+                } else if (tag == 'W') {
+                    /* PTT-key client socket: same feed as an admin dashboard,
+                     * once its user has logged in with username + PIN. */
+                    ws_conn_state_t *ws = ws_get_state(t);
+                    if (ws && ws->app && ws->authenticated)
+                        mg_ws_send(t, payload, (size_t)plen, WEBSOCKET_OP_TEXT);
+                }
             }
         }
     }
@@ -3141,8 +3213,14 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
                                 st->user_name);
                     st->ptt_held = 0;
                     if (g_ptt_holder == st) g_ptt_holder = NULL;
-                    /* Queue drains naturally; PTT releases when empty */
+                    /* Queue drains naturally; PTT releases when empty.
+                     * Close the virtual COR opened by ptt_on so ASR and
+                     * the recorder don't wait for a drop that never comes. */
+                    kerchevt_t vc = { .type = KERCHEVT_VCOR_DROP,
+                        .vcor = { .source = "web_ptt", .user_id = st->user_id } };
+                    kerchevt_fire(&vc);
                 }
+                if (st->app) atomic_fetch_sub(&g_app_ws_count, 1);
                 free(st);
                 ws_conn_state_t *nil = NULL;
                 ws_set_state(c, nil);
@@ -3270,7 +3348,7 @@ static void sse_publish_impl(const char *type,
      * web_event_handler: 'P' = public+admin, 'E' = admin-only. We need
      * our own heap buffer here because the 520 B stack buffer in
      * web_event_handler is too small for large snapshots. */
-    if (atomic_load(&g_sse_count) <= 0) return;
+    if (atomic_load(&g_sse_count) + atomic_load(&g_app_ws_count) <= 0) return;
 
     char *wbuf = malloc((size_t)n + 2);
     if (!wbuf) return;
@@ -3294,6 +3372,36 @@ static void emit_snapshot_burst(struct mg_connection *c, int admin)
         mg_printf(c, "data: %.*s\n\n", (int)s->line_len, s->line);
     }
     pthread_mutex_unlock(&g_sse_snap_mutex);
+}
+
+/* Same replay for a PTT-key client socket, one WebSocket text message per
+ * snapshot. The client is a trusted user (PTT key + username/PIN), so it
+ * gets the admin-scope snapshots too. Runs on the mongoose thread. */
+static void ws_emit_snapshot_burst(struct mg_connection *c)
+{
+    pthread_mutex_lock(&g_sse_snap_mutex);
+    for (int i = 0; i < g_sse_snap_count; i++) {
+        sse_snapshot_t *s = &g_sse_snaps[i];
+        if (!s->line || s->line_len == 0) continue;
+        mg_ws_send(c, s->line, s->line_len, WEBSOCKET_OP_TEXT);
+    }
+    pthread_mutex_unlock(&g_sse_snap_mutex);
+}
+
+/* Publish who is on the input right now, by name, so PTT clients and
+ * dashboards needn't map user ids themselves. Cached as the "caller"
+ * snapshot; user_id 0 / empty name = nobody identified. */
+static void publish_caller_snapshot(int user_id)
+{
+    if (!g_core || !g_core->sse_publish) return;
+    const kerchunk_user_t *u = (user_id > 0 && g_core->user_lookup_by_id)
+        ? g_core->user_lookup_by_id(user_id) : NULL;
+    char name[96] = "";
+    if (u) json_escape_str(u->name, name, sizeof(name));
+    char payload[160];
+    snprintf(payload, sizeof(payload), "{\"user_id\":%d,\"name\":\"%s\"}",
+             u ? user_id : 0, name);
+    g_core->sse_publish("caller", payload, 1 /* names are admin-only */);
 }
 
 /* Build and publish the current status snapshot.
@@ -3370,6 +3478,12 @@ static void web_event_handler(const kerchevt_t *evt, void *ud)
     case KERCHEVT_RX_TIMEOUT:
         publish_status_snapshot();
         break;
+    case KERCHEVT_CALLER_IDENTIFIED:
+        publish_caller_snapshot(evt->caller.user_id);
+        break;
+    case KERCHEVT_CALLER_CLEARED:
+        publish_caller_snapshot(0);
+        break;
     case KERCHEVT_ANNOUNCEMENT:
         /* Refresh the snapshot when emergency mode flips so the
          * dashboard's emergency_expires_at field tracks the active
@@ -3383,7 +3497,7 @@ static void web_event_handler(const kerchevt_t *evt, void *ud)
         break;
     }
 
-    if (atomic_load(&g_sse_count) <= 0)
+    if (atomic_load(&g_sse_count) + atomic_load(&g_app_ws_count) <= 0)
         return;
 
     /* First byte of wakeup payload is the audience scope:
@@ -3545,6 +3659,18 @@ static int web_configure(const kerchunk_config_t *cfg)
 
     v = kerchunk_config_get(cfg, "web", "ptt_enabled");
     g_ptt_enabled = (v && strcmp(v, "on") == 0);
+
+    v = kerchunk_config_get(cfg, "web", "ptt_key");
+    g_ptt_key[0] = '\0';
+    if (v && *v) {
+        size_t klen = strlen(v);
+        if (klen < WEB_PTT_KEY_MIN_LEN || klen > WEB_PTT_KEY_MAX_LEN)
+            g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
+                        "ptt_key must be %d-%d characters; PTT client socket off",
+                        WEB_PTT_KEY_MIN_LEN, WEB_PTT_KEY_MAX_LEN);
+        else
+            snprintf(g_ptt_key, sizeof(g_ptt_key), "%s", v);
+    }
 
     g_ptt_max_duration_s = kerchunk_config_get_duration_s(cfg, "web", "ptt_max_duration", 30);
     g_ptt_priority = kerchunk_config_get_int(cfg, "web", "ptt_priority", KERCHUNK_PRI_NORMAL);
@@ -3819,6 +3945,7 @@ static int cli_web(int argc, const char **argv, kerchunk_resp_t *r)
     resp_int(r, "sse_clients", atomic_load(&g_sse_count));
     resp_int(r, "audio_clients", atomic_load(&g_ws_audio_count));
     resp_bool(r, "ptt_enabled", g_ptt_enabled);
+    resp_bool(r, "ptt_app", g_ptt_key[0] != 0);
     if (g_ptt_enabled) {
         resp_int(r, "ptt_max_duration", g_ptt_max_duration_s);
         resp_int(r, "ptt_priority", g_ptt_priority);

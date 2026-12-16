@@ -95,4 +95,16 @@ int  web_throttle_fail(web_throttle_t *t, const char *key, time_t now);
 /* Record a correct password: forget the client's failures. */
 void web_throttle_success(web_throttle_t *t, const char *key);
 
+/* ── PTT app key (Authorization: Bearer) ── */
+
+#define WEB_PTT_KEY_MIN_LEN  16
+#define WEB_PTT_KEY_MAX_LEN  128
+
+/* 1 if an Authorization header value (len bytes, not necessarily
+ * NUL-terminated) is "Bearer <key>" with exactly the configured key,
+ * else 0. The scheme is matched case-insensitively and surrounding
+ * spaces are ignored. The key comparison is constant-time over the
+ * configured key's length. An empty or too-short key never matches. */
+int  web_bearer_matches(const char *hdr, size_t len, const char *key);
+
 #endif /* WEB_SESSION_H */
