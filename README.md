@@ -653,6 +653,8 @@ Controls the IDLE/RECEIVING/TAIL_WAIT/HANG_WAIT/TIMEOUT RX state machine and clo
 | `timeout_time` | ms | `180000` | Time-out timer (3 min max) |
 | `cor_debounce` | ms | `150` | Kerchunk filter (0 to disable) |
 | `rekey_debounce` | ms | `0` | Rekey filter during tail/hang (0 to disable) |
+| `min_call` | ms | `0` | Shortest key-up that counts as a call (0 to disable). Shorter key-ups are relayed but not recorded, logged, counted or given an initial CW ID |
+| `queue_preempt` | string | `debounced` | `debounced` = a key-up only cuts off queued audio once the repeater accepts it; `immediate` = on the first COS tick |
 | `tx_delay` | ms | `100` | Silence after PTT assert before audio |
 | `tx_tail` | ms | `200` | Silence after audio before PTT release |
 | `software_relay` | on/off | `off` | Relay RX audio to TX in software |
@@ -695,6 +697,7 @@ Interval capped at 15 min (FCC 95.1751).
 | `cwid_mode` | string | `always` | `always` = fixed timer, `on_call` = activity-triggered. `on_call` is the FCC-aligned default: a quiet repeater isn't "in operation" so doesn't need to ID. |
 | `cwid_interval` | duration | `10m` | ID interval. Accepts `15m`, `300s`, `600000` (ms). Capped at 15 min per FCC 95.1751. |
 | `cwid_tail` | duration | (interval) | on_call: delay before final ID after last activity |
+| `cwid_initial` | string | `always` | on_call: `if_due` skips the first-key-up ID when the last ID is newer than `cwid_interval` |
 | `cwid_wpm` | int | `20` | Words per minute (min 5) |
 | `cwid_freq` | Hz | `800` | Tone frequency |
 | `tx_ctcss` | int | -- | CTCSS freq x10 (e.g., 1318 = 131.8 Hz). Announced in voice ID as "PL 131.8" |

@@ -107,7 +107,7 @@ Two styles:
 - `mock_fire_timer(timer_id)` simulates timer expiry
 - DSP tests use libplcode encoders to generate synthetic signals
 
-Suite currently runs 318 cases across both styles.
+Suite currently runs 372 cases across both styles.
 
 ## DTMF command registration
 

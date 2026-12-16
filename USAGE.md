@@ -498,6 +498,8 @@ Order matters for dependencies:
 | `rekey_debounce` | `0` | Rekey filter during tail/hang, in ms (0 to disable, max 5000). COR must be held this long to re-enter RECEIVING |
 | `relay_mute_rekey` | `off` | Software relay: only retransmit while mod_repeater is RECEIVING, so a COR in tail/hang is muted until `rekey_debounce` accepts it |
 | `relay_mute_nocor` | `off` | Software relay: only retransmit while the raw COS bit is on (mutes the squelch tail during end_silence) |
+| `min_call` | `0` | Shortest key-up (COR assert to COR drop) that counts as a call, e.g. `1500ms` (0 = off, max 10s). Shorter key-ups are still relayed, but get no RX recording, CDR row, stats RX count (kerchunk counter instead) or `on_call` initial CW ID. Applies to modules with `use_repeater_debounce = on` |
+| `queue_preempt` | `debounced` | When a key-up may cut off queued audio (CW ID, TTS): `debounced` waits until mod_repeater accepts it (RECEIVING), so a COS blip can't chop a CW ID and force a re-send; `immediate` cuts on the first COS tick (old behaviour) |
 | `tx_delay` | `100` | Silence after PTT assert before audio, in ms |
 | `tx_tail` | `200ms` | Silence after audio before PTT release |
 | `software_relay` | `off` | Relay RX audio to TX in software |
@@ -505,6 +507,8 @@ Order matters for dependencies:
 | `require_identification` | `off` | Closed repeater: deny access unless identified |
 | `cwid_mode` | `always` | `always` = fixed-interval ID, `on_call` = ID only during/after activity (FCC-aligned) |
 | `cwid_interval` | `10m` | CW ID interval (accepts `15m`, `5m`, raw ms). Capped at 15m per FCC 95.1751 |
+| `cwid_tail` | (interval) | `on_call`: delay before the final ID after the last activity |
+| `cwid_initial` | `always` | `on_call`: `always` IDs on every first key-up after idle; `if_due` only does so when the last ID is at least `cwid_interval` old (otherwise the interval keeps counting from the last ID) |
 | `cwid_wpm` | `20` | Morse code speed in words per minute |
 | `cwid_freq` | `800` | CW tone frequency in Hz |
 | `voice_id` | `on` | Announce frequency/PL via TTS after CW ID |

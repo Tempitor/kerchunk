@@ -11,12 +11,25 @@
  *               2. ID every N minutes during conversation
  *               3. Final ID N minutes after last activity
  *               4. Silent when idle (RT97L-style)
+ *
+ *   on_call options ([repeater] section):
+ *     cwid_initial = always | if_due
+ *         "always" (default): step 1 IDs on every first key-up after
+ *         the channel was idle. "if_due": step 1 only IDs if the
+ *         last ID is at least cwid_interval old; otherwise the
+ *         interval keeps counting from the last ID, like a rekey.
+ *     min_call = <duration>   (default 0 = off)
+ *         A key-up shorter than this (COR assert to COR drop) does
+ *         not trigger the step-1 ID. The interval clock then starts
+ *         at that key-up, so a run of short key-ups still gets an ID
+ *         within cwid_interval, and the final ID (step 3) still runs.
  */
 
 #include "kerchunk.h"
 #include "kerchunk_module.h"
 #include "kerchunk_log.h"
 #include "kerchunk_queue.h"
+#include "kerchunk_min_call.h"
 #include "plcode.h"
 #include <stdio.h>
 #include <string.h>
@@ -63,6 +76,13 @@ static oc_state_t  g_oc_state  = OC_IDLE;
 static int g_oc_timer_id       = -1;  /* repeating timer (ACTIVE) or one-shot (TAIL) */
 static int g_cwid_tail_ms      = 0;   /* tail timer duration (0 = use cwid_interval) */
 static uint64_t g_last_id_ms   = 0;   /* monotonic ms of last queued CW ID (0 = never) */
+static int g_initial_if_due    = 0;   /* [repeater] cwid_initial = if_due */
+static int g_min_call_ms       = 0;   /* [repeater] min_call (0 = off) */
+static int g_pending_initial   = 0;   /* g_pending came from a first key-up */
+static uint64_t g_cor_start_ms = 0;   /* monotonic ms of current/last COR assert */
+static uint64_t g_cor_end_ms   = 0;   /* monotonic ms of last COR drop */
+static int g_cor_up            = 0;
+static uint64_t g_skip_ref_ms  = 0;   /* key-up whose initial ID min_call skipped */
 
 static uint64_t cwid_now_ms(void)
 {
@@ -357,6 +377,7 @@ static void send_cwid(void)
     kerchevt_fire(&ae);
 
     g_pending = 0;
+    g_pending_initial = 0;
     publish_cwid_snapshot();
 }
 
@@ -384,6 +405,7 @@ static void cwid_timer_cb(void *ud)
         send_cwid();
     } else {
         g_pending = 1;
+        g_pending_initial = 0;
         g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD, "CW ID deferred (channel busy)");
     }
 }
@@ -408,6 +430,7 @@ static void oc_active_tick(void *ud)
         send_cwid();
     } else {
         g_pending = 1;
+        g_pending_initial = 0;   /* periodic ID: always required */
     }
 }
 
@@ -454,16 +477,24 @@ static void oc_enter_active(int from_idle)
     oc_cancel_timer();
     g_oc_state = OC_ACTIVE;
 
+    /* Interval clock: the last ID, or a newer key-up whose initial ID
+     * min_call skipped (so a run of short key-ups is still IDed
+     * within cwid_interval of its start). 0 = no reference. */
+    uint64_t ref = g_last_id_ms > g_skip_ref_ms ? g_last_id_ms : g_skip_ref_ms;
+
     int first_ms = g_cwid_interval_ms;
-    if (from_idle) {
+    if (from_idle && (!g_initial_if_due || ref == 0)) {
         g_pending = 1;  /* initial ID needed after idle period */
+        g_pending_initial = 1;
     } else {
-        uint64_t since = g_last_id_ms ? cwid_now_ms() - g_last_id_ms
-                                      : (uint64_t)g_cwid_interval_ms;
-        if (since >= (uint64_t)g_cwid_interval_ms)
+        uint64_t since = ref ? cwid_now_ms() - ref
+                             : (uint64_t)g_cwid_interval_ms;
+        if (since >= (uint64_t)g_cwid_interval_ms) {
             g_pending = 1;  /* overdue: ID as soon as the channel clears */
-        else
+            g_pending_initial = from_idle;
+        } else {
             first_ms = g_cwid_interval_ms - (int)since;
+        }
     }
 
     if (first_ms < g_cwid_interval_ms)
@@ -473,7 +504,7 @@ static void oc_enter_active(int from_idle)
         g_oc_timer_id = g_core->timer_create(g_cwid_interval_ms, 1,
                                               oc_active_tick, NULL);
     g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD, "on_call: →ACTIVE (%s, next ID due in %dms)",
-                from_idle ? "initial, pending" :
+                from_idle ? (g_pending ? "initial, pending" : "initial, not due") :
                 g_pending ? "rekey, overdue" : "rekey",
                 first_ms);
     publish_cwid_snapshot();
@@ -492,6 +523,42 @@ static void oc_enter_tail(void)
     publish_cwid_snapshot();
 }
 
+/* min_call: drop the step-1 ID if the key-up that triggered it was
+ * shorter than min_call. Returns 1 if it was dropped. Only the initial
+ * ID is skipped; periodic, overdue and re-sent IDs always go out. */
+static int skip_short_initial(void)
+{
+    if (!g_pending || !g_pending_initial || g_min_call_ms <= 0 ||
+        g_cor_start_ms == 0)
+        return 0;
+    uint64_t end = g_cor_up ? cwid_now_ms() : g_cor_end_ms;
+    uint64_t dur = end > g_cor_start_ms ? end - g_cor_start_ms : 0;
+    if (dur >= (uint64_t)g_min_call_ms)
+        return 0;
+    g_pending = 0;
+    g_pending_initial = 0;
+    g_skip_ref_ms = g_cor_start_ms;
+    g_core->log(KERCHUNK_LOG_INFO, LOG_MOD,
+                "short key-up (%llums < min_call %dms): no initial ID",
+                (unsigned long long)dur, g_min_call_ms);
+    publish_cwid_snapshot();
+    return 1;
+}
+
+static void on_cor_assert(const kerchevt_t *evt, void *ud)
+{
+    (void)evt; (void)ud;
+    g_cor_start_ms = cwid_now_ms();
+    g_cor_up = 1;
+}
+
+static void on_cor_drop(const kerchevt_t *evt, void *ud)
+{
+    (void)evt; (void)ud;
+    g_cor_end_ms = cwid_now_ms();
+    g_cor_up = 0;
+}
+
 /* ── event handlers (shared by both modes) ── */
 
 static void on_queue_preempted(const kerchevt_t *evt, void *ud)
@@ -504,6 +571,7 @@ static void on_queue_preempted(const kerchevt_t *evt, void *ud)
      * Mark pending so it re-sends after the channel clears.
      * FCC requires the ID to complete. */
     g_pending = 1;
+    g_pending_initial = 0;
     g_core->log(KERCHUNK_LOG_INFO, LOG_MOD,
                 "CW ID preempted by COR — will re-send after channel clears");
     publish_cwid_snapshot();
@@ -515,6 +583,7 @@ static void on_tail_start(const kerchevt_t *evt, void *ud)
     /* Tail hang started — TX just ended, channel is momentarily clear.
      * This is the ideal time to send a pending CW ID without stepping
      * on live audio. Works for both modes. */
+    skip_short_initial();
     if (g_pending && !is_quiet_hour())
         send_cwid();
 }
@@ -542,6 +611,7 @@ static void on_state_change(const kerchevt_t *evt, void *ud)
     case OC_ACTIVE:
         /* Channel went idle → send pending ID if timer fired, then TAIL */
         if (ns == 0) {
+            skip_short_initial();
             if (g_pending && !is_quiet_hour())
                 send_cwid();
             oc_enter_tail();
@@ -564,6 +634,8 @@ static int cwid_load(kerchunk_core_t *core)
     core->subscribe(KERCHEVT_TAIL_START, on_tail_start, NULL);
     core->subscribe(KERCHEVT_RX_STATE_CHANGE, on_state_change, NULL);
     core->subscribe(KERCHEVT_QUEUE_PREEMPTED, on_queue_preempted, NULL);
+    core->subscribe(KERCHEVT_COR_ASSERT, on_cor_assert, NULL);
+    core->subscribe(KERCHEVT_COR_DROP, on_cor_drop, NULL);
     return 0;
 }
 
@@ -642,6 +714,12 @@ static int cwid_configure(const kerchunk_config_t *cfg)
 
     g_cwid_tail_ms = kerchunk_config_get_duration_ms(cfg, "repeater", "cwid_tail", 0);
 
+    const char *init_str = kerchunk_config_get(cfg, "repeater", "cwid_initial");
+    g_initial_if_due = (init_str && strcmp(init_str, "if_due") == 0);
+    g_min_call_ms = kerchunk_min_call_read(cfg);
+    g_pending_initial = 0;
+    g_skip_ref_ms = 0;
+
     /* Cancel any existing timers/schedules */
     if (g_sched_id >= 0) {
         g_core->schedule_cancel(g_sched_id);
@@ -658,10 +736,12 @@ static int cwid_configure(const kerchunk_config_t *cfg)
                     g_callsign, g_cwid_interval_ms / 1000, g_cwid_wpm, g_cwid_freq);
     } else {
         g_core->log(KERCHUNK_LOG_INFO, LOG_MOD,
-                    "mode=on_call callsign=%s interval=%ds tail=%ds wpm=%d freq=%d",
+                    "mode=on_call callsign=%s interval=%ds tail=%ds wpm=%d freq=%d "
+                    "initial=%s min_call=%dms",
                     g_callsign, g_cwid_interval_ms / 1000,
                     (g_cwid_tail_ms > 0 ? g_cwid_tail_ms : g_cwid_interval_ms) / 1000,
-                    g_cwid_wpm, g_cwid_freq);
+                    g_cwid_wpm, g_cwid_freq,
+                    g_initial_if_due ? "if_due" : "always", g_min_call_ms);
     }
 
     if (g_quiet_start >= 0 && g_quiet_end >= 0)
@@ -677,6 +757,8 @@ static void cwid_unload(void)
     g_core->unsubscribe(KERCHEVT_TAIL_START, on_tail_start);
     g_core->unsubscribe(KERCHEVT_RX_STATE_CHANGE, on_state_change);
     g_core->unsubscribe(KERCHEVT_QUEUE_PREEMPTED, on_queue_preempted);
+    g_core->unsubscribe(KERCHEVT_COR_ASSERT, on_cor_assert);
+    g_core->unsubscribe(KERCHEVT_COR_DROP, on_cor_drop);
     if (g_sched_id >= 0) {
         g_core->schedule_cancel(g_sched_id);
         g_sched_id = -1;

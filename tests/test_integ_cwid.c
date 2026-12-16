@@ -3,7 +3,8 @@
  *
  * Tests: timer fires CW ID when idle, defers when busy,
  *        pending clears after send, immediate send on IDLE transition,
- *        on_call interval measured from the last ID across rekeys.
+ *        on_call interval measured from the last ID across rekeys,
+ *        cwid_initial = if_due, [repeater] min_call.
  */
 
 #include "test_integ_mock.h"
@@ -418,6 +419,151 @@ void test_integ_cwid_module(void)
     test_end();
 
     oc_tail_expire(NULL);   /* back to IDLE for clean teardown */
+
+    /* ── cwid_initial = if_due ── */
+
+    kerchevt_t cor_up = { .type = KERCHEVT_COR_ASSERT };
+    kerchevt_t cor_dn = { .type = KERCHEVT_COR_DROP };
+
+    /* 28. First key-up after idle, last ID 2 min ago: no immediate ID */
+    test_begin("cwid: if_due skips initial ID when last ID is recent");
+    kerchunk_config_set(cfg, "repeater", "cwid_initial", "if_due");
+    cwid_configure(cfg);
+    test_assert(g_oc_state == OC_IDLE, "configure should reset to IDLE");
+    g_last_id_ms = cwid_now_ms() - 120000;
+    g_mock.receiving = 1;
+    kerchevt_fire(&key_up);
+    test_assert(g_oc_state == OC_ACTIVE, "state not ACTIVE");
+    test_assert(g_pending == 0, "initial ID should not be pending");
+    {
+        int tid = mock_find_timer(oc_resume_tick);
+        test_assert(tid >= 0, "resume one-shot not armed");
+    }
+    g_mock.receiving = 0;
+    g_mock.buffer_calls = 0;
+    kerchevt_fire(&key_dn);
+    test_assert(g_mock.buffer_calls == 0, "no ID expected on unkey");
+    test_assert(g_oc_state == OC_TAIL, "state not TAIL");
+    test_end();
+
+    /* 29. First key-up after idle, last ID long ago: ID as usual */
+    test_begin("cwid: if_due still IDs when last ID is old");
+    oc_tail_expire(NULL);
+    g_last_id_ms = cwid_now_ms() - 700000;
+    g_mock.receiving = 1;
+    kerchevt_fire(&key_up);
+    test_assert(g_pending == 1, "initial ID should be pending");
+    g_mock.receiving = 0;
+    g_mock.buffer_calls = 0;
+    kerchevt_fire(&key_dn);
+    test_assert(g_mock.buffer_calls >= 1, "initial ID not sent");
+    test_end();
+
+    /* 30. if_due with no ID ever sent: IDs on the first key-up */
+    test_begin("cwid: if_due IDs on first key-up when never IDed");
+    oc_tail_expire(NULL);
+    g_last_id_ms = 0;
+    g_mock.receiving = 1;
+    kerchevt_fire(&key_up);
+    test_assert(g_pending == 1, "initial ID should be pending");
+    g_mock.receiving = 0;
+    kerchevt_fire(&key_dn);
+    oc_tail_expire(NULL);
+    test_end();
+
+    /* ── min_call ── */
+
+    kerchunk_config_set(cfg, "repeater", "cwid_initial", "always");
+    kerchunk_config_set(cfg, "repeater", "min_call", "1500");
+    cwid_configure(cfg);
+
+    /* 31. Short first key-up: no initial ID, interval clock starts */
+    test_begin("cwid: min_call skips initial ID for a short key-up");
+    g_last_id_ms = 0;                         /* never IDed */
+    g_mock.receiving = 1;
+    kerchevt_fire(&cor_up);
+    kerchevt_fire(&key_up);
+    test_assert(g_pending == 1, "initial ID should be pending");
+    g_cor_start_ms = cwid_now_ms() - 800;     /* 0.8 s key-up */
+    g_mock.receiving = 0;
+    g_mock.buffer_calls = 0;
+    mock_fire_simple(KERCHEVT_TAIL_START);    /* repeater: RECEIVING→TAIL */
+    kerchevt_fire(&cor_dn);
+    test_assert(g_mock.buffer_calls == 0, "short key-up should not ID");
+    test_assert(g_pending == 0, "pending not cleared");
+    test_assert(g_skip_ref_ms != 0, "interval clock not started");
+    kerchevt_fire(&key_dn);
+    test_assert(g_mock.buffer_calls == 0, "no ID on idle either");
+    test_assert(g_oc_state == OC_TAIL, "final ID must still be scheduled");
+    test_assert(mock_find_timer(oc_tail_expire) >= 0, "tail timer not armed");
+    test_end();
+
+    /* 32. More short key-ups within the interval: still no ID */
+    test_begin("cwid: min_call burst of short key-ups stays quiet");
+    g_mock.receiving = 1;
+    kerchevt_fire(&cor_up);
+    kerchevt_fire(&key_up);                   /* TAIL→ACTIVE */
+    test_assert(g_pending == 0, "not due yet");
+    g_mock.receiving = 0;
+    kerchevt_fire(&cor_dn);
+    kerchevt_fire(&key_dn);
+    test_assert(g_mock.buffer_calls == 0, "no ID expected");
+    test_end();
+
+    /* 33. Short key-ups still get an ID once the interval runs out */
+    test_begin("cwid: min_call never delays past cwid_interval");
+    g_skip_ref_ms = cwid_now_ms() - 700000;   /* run started 11+ min ago */
+    g_mock.receiving = 1;
+    kerchevt_fire(&cor_up);
+    kerchevt_fire(&key_up);
+    test_assert(g_pending == 1, "overdue ID not pending");
+    g_cor_start_ms = cwid_now_ms() - 500;
+    g_mock.receiving = 0;
+    mock_fire_simple(KERCHEVT_TAIL_START);
+    test_assert(g_mock.buffer_calls >= 1, "overdue ID skipped by min_call");
+    kerchevt_fire(&cor_dn);
+    kerchevt_fire(&key_dn);
+    oc_tail_expire(NULL);
+    test_end();
+
+    /* 34. Long first key-up: initial ID as usual */
+    test_begin("cwid: min_call keeps initial ID for a long key-up");
+    g_last_id_ms = 0;                         /* never IDed */
+    g_skip_ref_ms = 0;
+    g_mock.receiving = 1;
+    kerchevt_fire(&cor_up);
+    kerchevt_fire(&key_up);
+    g_cor_start_ms = cwid_now_ms() - 3000;
+    g_mock.receiving = 0;
+    g_mock.buffer_calls = 0;
+    mock_fire_simple(KERCHEVT_TAIL_START);
+    test_assert(g_mock.buffer_calls >= 1, "initial ID not sent");
+    kerchevt_fire(&cor_dn);
+    kerchevt_fire(&key_dn);
+    oc_tail_expire(NULL);
+    test_end();
+
+    /* 35. Preempted ID is re-sent even after a short key-up */
+    test_begin("cwid: re-send after preemption ignores min_call");
+    g_mock.receiving = 1;
+    kerchevt_fire(&cor_up);
+    kerchevt_fire(&key_up);                   /* IDLE→ACTIVE, initial */
+    {
+        kerchevt_t pe = { .type = KERCHEVT_QUEUE_PREEMPTED,
+                          .preempt = { .source = "cwid", .items_flushed = 1 } };
+        kerchevt_fire(&pe);
+    }
+    g_cor_start_ms = cwid_now_ms() - 600;
+    g_mock.receiving = 0;
+    g_mock.buffer_calls = 0;
+    mock_fire_simple(KERCHEVT_TAIL_START);
+    test_assert(g_mock.buffer_calls >= 1, "preempted ID not re-sent");
+    kerchevt_fire(&cor_dn);
+    kerchevt_fire(&key_dn);
+    oc_tail_expire(NULL);
+    test_end();
+
+    kerchunk_config_set(cfg, "repeater", "min_call", "0");
 
     mod_cwid.unload();
     kerchevt_shutdown();

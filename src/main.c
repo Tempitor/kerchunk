@@ -14,6 +14,7 @@
 #include "kerchunk_txactivity.h"
 #include "kerchunk_audio_tick.h"
 #include "kerchunk_tx_state.h"
+#include "kerchunk_preempt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1005,6 +1006,31 @@ static kerchunk_audio_state_t g_audio_state = {
     .relay_cos      = 1,
 };
 
+/* Queue preemption state (main thread only). See kerchunk_preempt.h. */
+static kerchunk_preempt_t      g_preempt;
+static kerchunk_preempt_mode_t g_preempt_mode = KERCHUNK_PREEMPT_DEBOUNCED;
+
+/* Flush the outbound queue because a local user keyed up, and fire
+ * QUEUE_PREEMPTED so modules (CWID, etc.) can re-queue. */
+static void preempt_queue_for_rx(uint64_t ts_us)
+{
+    char preempt_source[QUEUE_SOURCE_MAX] = "";
+    int flushed = kerchunk_queue_preempt(preempt_source,
+                                          sizeof(preempt_source));
+    if (flushed <= 0)
+        return;
+    KERCHUNK_LOG_I(LOG_MOD,
+        "TX preempted queue: %d items flushed (source=%s)",
+        flushed, preempt_source[0] ? preempt_source : "?");
+    kerchevt_t pe = {
+        .type = KERCHEVT_QUEUE_PREEMPTED,
+        .timestamp_us = ts_us,
+        .preempt = { .source = preempt_source,
+                     .items_flushed = flushed },
+    };
+    kerchevt_fire(&pe);
+}
+
 /* Track mod_repeater's FSM for the relay gate (state 1 = RECEIVING). */
 static void relay_gate_on_rx_state(const kerchevt_t *evt, void *ud)
 {
@@ -1627,6 +1653,17 @@ int main(int argc, char **argv)
                    g_audio_state.relay_mute_rekey ? "on" : "off",
                    g_audio_state.relay_mute_nocor ? "on" : "off");
 
+    /* Queue preemption by an incoming key-up: "debounced" (default)
+     * waits for mod_repeater to accept the key-up; "immediate" cuts
+     * the queue on the first COS tick (original behaviour). */
+    const char *qp = kerchunk_config_get(cfg, "repeater", "queue_preempt");
+    g_preempt_mode = (qp && strcmp(qp, "immediate") == 0)
+                     ? KERCHUNK_PREEMPT_IMMEDIATE : KERCHUNK_PREEMPT_DEBOUNCED;
+    g_preempt.pending = 0;
+    KERCHUNK_LOG_I(LOG_MOD, "queue_preempt=%s",
+                   g_preempt_mode == KERCHUNK_PREEMPT_IMMEDIATE
+                   ? "immediate" : "debounced");
+
     KERCHUNK_LOG_I(LOG_MOD, "tx_delay=%dms tx_tail=%dms software_relay=%s "
                  "relay_drain=%dms",
                  g_audio_state.tx_delay_ms, g_audio_state.tx_tail_ms, g_audio_state.software_relay ? "on" : "off",
@@ -1836,27 +1873,6 @@ int main(int argc, char **argv)
                 "TX begin: cos=%d dtmf=%d",
                 tx.cos_bit_sticky, dtmf_active);
 
-            /* Preempt queue if it was actively playing — incoming
-             * transmission takes priority over announcements.
-             * Fire QUEUE_PREEMPTED so modules (CWID, etc.) can re-queue. */
-            if (kerchunk_queue_is_draining() || kerchunk_queue_depth() > 0) {
-                char preempt_source[QUEUE_SOURCE_MAX] = "";
-                int flushed = kerchunk_queue_preempt(preempt_source,
-                                                      sizeof(preempt_source));
-                if (flushed > 0) {
-                    KERCHUNK_LOG_I(LOG_MOD,
-                        "TX preempted queue: %d items flushed (source=%s)",
-                        flushed, preempt_source[0] ? preempt_source : "?");
-                    kerchevt_t pe = {
-                        .type = KERCHEVT_QUEUE_PREEMPTED,
-                        .timestamp_us = tick_start,
-                        .preempt = { .source = preempt_source,
-                                     .items_flushed = flushed },
-                    };
-                    kerchevt_fire(&pe);
-                }
-            }
-
             kerchunk_core_set_cor(1);
             kerchevt_t ev = {
                 .type = KERCHEVT_COR_ASSERT,
@@ -1877,6 +1893,23 @@ int main(int argc, char **argv)
                 .cor = { .active = 0 },
             };
             kerchevt_fire(&ev);
+        }
+
+        /* Queue preemption by an incoming key-up. In "debounced" mode
+         * (default) this waits until mod_repeater accepts the key-up, so
+         * a COS blip it filters out can't chop a CW ID half way. Runs
+         * after COR_ASSERT has been dispatched, so a repeater with no
+         * debounce is already RECEIVING on the BEGIN tick. */
+        {
+            kerchunk_preempt_in_t pin = {
+                .tx_begin    = (txev == KERCHUNK_TXACT_BEGIN),
+                .tx_end      = (txev == KERCHUNK_TXACT_END),
+                .queue_busy  = kerchunk_queue_is_draining() ||
+                               kerchunk_queue_depth() > 0,
+                .rx_accepted = g_audio_state.relay_gate,
+            };
+            if (kerchunk_preempt_tick(&g_preempt, g_preempt_mode, &pin))
+                preempt_queue_for_rx(tick_start);
         }
 
         /* Tick event */
