@@ -13,6 +13,7 @@
 #include "kerchunk.h"
 #include "kerchunk_module.h"
 #include "kerchunk_log.h"
+#include "kerchunk_min_call.h"
 #include "kerchunk_rrd.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,7 @@ static int  g_use_rpt_debounce = 1;
 static int  g_rx_state;      /* last mod_repeater state seen */
 static int  g_rx_qualified;  /* RECEIVING seen during this COR cycle */
 static int  g_rx_seen;       /* mod_repeater has reported a state */
+static int  g_min_call_ms;   /* [repeater] min_call (0 = off) */
 
 static void on_rx_state_change(const kerchevt_t *evt, void *ud)
 {
@@ -62,6 +64,7 @@ static void read_rpt_debounce_cfg(const kerchunk_config_t *cfg)
 {
     const char *v = kerchunk_config_get(cfg, "stats", "use_repeater_debounce");
     g_use_rpt_debounce = !(v && strcmp(v, "off") == 0);
+    g_min_call_ms = kerchunk_min_call_read(cfg);
 }
 static kerchunk_rrd_t  *g_rrd;
 static char g_rrd_path[256] = "/var/lib/kerchunk/stats.rrd";
@@ -161,6 +164,11 @@ static void on_cor_drop(const kerchevt_t *evt, void *ud)
     g_cor_active = 0;
 
     uint32_t dur_ms = (uint32_t)((evt->timestamp_us - g_cor_start_us) / 1000);
+
+    /* [repeater] min_call: a key-up shorter than this is a kerchunk */
+    if (keep && g_use_rpt_debounce &&
+        !kerchunk_min_call_ok(g_min_call_ms, g_cor_start_us, evt->timestamp_us))
+        keep = 0;
 
     if (!keep) {
         /* COR blip the repeater filtered out (never reached RECEIVING).

@@ -14,6 +14,7 @@
 #include "kerchunk_module.h"
 #include "kerchunk_log.h"
 #include "kerchunk_queue.h"   /* kerchunk_queue_drain_source — skip courtesy */
+#include "kerchunk_min_call.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,8 @@ static int  g_use_rpt_debounce = 1;
 static int  g_rx_state;      /* last mod_repeater state seen */
 static int  g_rx_qualified;  /* RECEIVING seen during this COR cycle */
 static int  g_rx_seen;       /* mod_repeater has reported a state */
+static int  g_min_call_ms;   /* [repeater] min_call (0 = off) */
+static uint64_t g_cor_start_us;
 
 static void on_rx_state_change(const kerchevt_t *evt, void *ud)
 {
@@ -420,7 +423,8 @@ static void tx_stop(void)
 
 static void on_cor_assert(const kerchevt_t *evt, void *ud)
 {
-    (void)evt; (void)ud;
+    (void)ud;
+    g_cor_start_us = evt->timestamp_us;
     if (!g_enabled) return;
     /* mod_repeater may already be in RECEIVING (instant rekey) */
     g_rx_qualified = (g_rx_state == REC_RX_RECEIVING);
@@ -429,8 +433,17 @@ static void on_cor_assert(const kerchevt_t *evt, void *ud)
 
 static void on_cor_drop(const kerchevt_t *evt, void *ud)
 {
-    (void)evt; (void)ud;
+    (void)ud;
     int keep = take_rx_qualified();
+    /* [repeater] min_call: key-ups shorter than this are discarded too */
+    if (keep && g_use_rpt_debounce &&
+        !kerchunk_min_call_ok(g_min_call_ms, g_cor_start_us, evt->timestamp_us)) {
+        keep = 0;
+        if (g_enabled)
+            g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD,
+                        "discarding RX shorter than min_call (%dms)",
+                        g_min_call_ms);
+    }
     if (!g_enabled) return;
     rx_stop(keep);
 }
@@ -532,6 +545,7 @@ static int recorder_configure(const kerchunk_config_t *cfg)
 
     v = kerchunk_config_get(cfg, "recording", "use_repeater_debounce");
     g_use_rpt_debounce = !(v && strcmp(v, "off") == 0);
+    g_min_call_ms = kerchunk_min_call_read(cfg);
 
     if (g_enabled) {
         if (mkdir(g_dir, 0755) != 0 && errno != EEXIST)
@@ -540,9 +554,9 @@ static int recorder_configure(const kerchunk_config_t *cfg)
     }
 
     g_core->log(KERCHUNK_LOG_INFO, LOG_MOD,
-                "enabled=%d dir=%s max_duration=%ds rpt_debounce=%s",
+                "enabled=%d dir=%s max_duration=%ds rpt_debounce=%s min_call=%dms",
                 g_enabled, g_dir, g_max_duration_s,
-                g_use_rpt_debounce ? "on" : "off");
+                g_use_rpt_debounce ? "on" : "off", g_min_call_ms);
     publish_recorder_snapshot();
     return 0;
 }

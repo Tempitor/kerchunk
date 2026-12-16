@@ -202,6 +202,31 @@ void test_integ_cdr(void)
     }
     test_end();
 
+    /* 11. [repeater] min_call: short key-up gets no CDR row */
+    test_begin("cdr: key-up shorter than min_call not logged");
+    {
+        kerchunk_config_set(cfg, "repeater", "min_call", "1500");
+        cdr_configure(cfg);
+        int calls_before = g_today_calls;
+        long rows_before = count_csv_rows();
+        kerchevt_t a = { .type = KERCHEVT_COR_ASSERT, .timestamp_us = 1000000 };
+        kerchevt_t d = { .type = KERCHEVT_COR_DROP,   .timestamp_us = 1800000 };
+        kerchevt_fire(&a);
+        kerchevt_fire(&d);
+        test_assert(g_today_calls == calls_before, "short key-up counted");
+        test_assert(count_csv_rows() == rows_before, "short key-up logged");
+
+        kerchevt_t a2 = { .type = KERCHEVT_COR_ASSERT, .timestamp_us = 5000000 };
+        kerchevt_t d2 = { .type = KERCHEVT_COR_DROP,   .timestamp_us = 7000000 };
+        kerchevt_fire(&a2);
+        kerchevt_fire(&d2);
+        test_assert(g_today_calls == calls_before + 1, "long key-up not counted");
+        test_assert(count_csv_rows() == rows_before + 1, "long key-up not logged");
+        kerchunk_config_set(cfg, "repeater", "min_call", "0");
+        cdr_configure(cfg);
+    }
+    test_end();
+
     mod_cdr.unload();
     kerchevt_shutdown();
     kerchunk_user_shutdown();

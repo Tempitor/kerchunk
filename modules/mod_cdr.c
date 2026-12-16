@@ -16,6 +16,7 @@
 #include "kerchunk.h"
 #include "kerchunk_module.h"
 #include "kerchunk_log.h"
+#include "kerchunk_min_call.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,8 @@ static int  g_enabled  = 1;
  * kerchunk_rx_state_name(): 1 = RECEIVING. */
 #define CDR_RX_RECEIVING 1
 static int  g_use_rpt_debounce = 1;
+static int  g_min_call_ms;   /* [repeater] min_call (0 = off) */
+static uint64_t g_cor_start_us;
 static int  g_rx_state;      /* last mod_repeater state seen */
 static int  g_rx_qualified;  /* RECEIVING seen during this COR cycle */
 static int  g_rx_seen;       /* mod_repeater has reported a state */
@@ -285,7 +288,8 @@ static void publish_cdr_snapshot(void)
 
 static void on_cor_assert(const kerchevt_t *evt, void *ud)
 {
-    (void)evt; (void)ud;
+    (void)ud;
+    g_cor_start_us = evt->timestamp_us;
     if (!g_enabled) return;
 
     /* mod_repeater may already be in RECEIVING (instant rekey) */
@@ -306,8 +310,12 @@ static void on_cor_assert(const kerchevt_t *evt, void *ud)
 
 static void on_cor_drop(const kerchevt_t *evt, void *ud)
 {
-    (void)evt; (void)ud;
+    (void)ud;
     int keep = take_rx_qualified();
+    /* [repeater] min_call: key-ups shorter than this get no CDR row */
+    if (keep && g_use_rpt_debounce &&
+        !kerchunk_min_call_ok(g_min_call_ms, g_cor_start_us, evt->timestamp_us))
+        keep = 0;
     if (!g_enabled || !g_in_call) return;
 
     /*
@@ -322,7 +330,7 @@ static void on_cor_drop(const kerchevt_t *evt, void *ud)
         write_cdr();
     else
         g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD,
-                    "skipping CDR for COR blip filtered by repeater debounce");
+                    "skipping CDR for COR blip (repeater debounce / min_call)");
     g_in_call = 0;
     g_call_user_id = 0;
     g_call_user_name[0] = '\0';
@@ -532,14 +540,15 @@ static int cdr_configure(const kerchunk_config_t *cfg)
 
     v = kerchunk_config_get(cfg, "cdr", "use_repeater_debounce");
     g_use_rpt_debounce = !(v && strcmp(v, "off") == 0);
+    g_min_call_ms = kerchunk_min_call_read(cfg);
 
     if (g_enabled) {
         ensure_dir();
         replay_today_from_csv();
     }
 
-    g_core->log(KERCHUNK_LOG_INFO, LOG_MOD, "enabled=%d dir=%s rpt_debounce=%s",
-                g_enabled, g_dir, g_use_rpt_debounce ? "on" : "off");
+    g_core->log(KERCHUNK_LOG_INFO, LOG_MOD, "enabled=%d dir=%s rpt_debounce=%s min_call=%dms",
+                g_enabled, g_dir, g_use_rpt_debounce ? "on" : "off", g_min_call_ms);
     publish_cdr_snapshot();
     return 0;
 }
