@@ -62,6 +62,14 @@ static cwid_mode_t g_mode      = CWID_MODE_ALWAYS;
 static oc_state_t  g_oc_state  = OC_IDLE;
 static int g_oc_timer_id       = -1;  /* repeating timer (ACTIVE) or one-shot (TAIL) */
 static int g_cwid_tail_ms      = 0;   /* tail timer duration (0 = use cwid_interval) */
+static uint64_t g_last_id_ms   = 0;   /* monotonic ms of last queued CW ID (0 = never) */
+
+static uint64_t cwid_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
 
 /* ── libcurl helpers ── */
 
@@ -310,6 +318,7 @@ static void send_cwid(void)
         g_core->queue_silence(200, KERCHUNK_PRI_LOW);
         int id = g_core->queue_audio_buffer(buf, pos, KERCHUNK_PRI_LOW, 0);
         if (id > 0) kerchunk_queue_tag_item(id, "cwid");
+        g_last_id_ms = cwid_now_ms();
         g_core->queue_silence(100, KERCHUNK_PRI_LOW);
 
         g_core->log(KERCHUNK_LOG_INFO, LOG_MOD, "CW ID queued: %s (%zu samples)",
@@ -402,6 +411,18 @@ static void oc_active_tick(void *ud)
     }
 }
 
+/* One-shot timer armed when a conversation resumes mid-interval: run
+ * the normal ACTIVE tick, then fall back to the regular repeating timer. */
+static void oc_resume_tick(void *ud)
+{
+    (void)ud;
+    g_oc_timer_id = -1;
+    oc_active_tick(NULL);
+    if (g_oc_state == OC_ACTIVE && g_oc_timer_id < 0)
+        g_oc_timer_id = g_core->timer_create(g_cwid_interval_ms, 1,
+                                              oc_active_tick, NULL);
+}
+
 /* One-shot timer fires during TAIL state — final ID then go idle */
 static void oc_tail_expire(void *ud)
 {
@@ -423,19 +444,38 @@ static void oc_tail_expire(void *ud)
  *
  * g_pending is ONLY set here on the initial IDLE→ACTIVE transition (the
  * first key-up after silence).  Re-entries from TAIL (continuing conversation)
- * do NOT set pending — the repeating timer handles periodic IDs. */
+ * do NOT set pending — the repeating timer handles periodic IDs.
+ *
+ * On a re-entry from TAIL the interval keeps counting from the last ID
+ * rather than restarting: otherwise every over restarts the clock and a
+ * conversation with gaps shorter than cwid_interval never gets an ID. */
 static void oc_enter_active(int from_idle)
 {
     oc_cancel_timer();
     g_oc_state = OC_ACTIVE;
 
-    if (from_idle)
+    int first_ms = g_cwid_interval_ms;
+    if (from_idle) {
         g_pending = 1;  /* initial ID needed after idle period */
+    } else {
+        uint64_t since = g_last_id_ms ? cwid_now_ms() - g_last_id_ms
+                                      : (uint64_t)g_cwid_interval_ms;
+        if (since >= (uint64_t)g_cwid_interval_ms)
+            g_pending = 1;  /* overdue: ID as soon as the channel clears */
+        else
+            first_ms = g_cwid_interval_ms - (int)since;
+    }
 
-    g_oc_timer_id = g_core->timer_create(g_cwid_interval_ms, 1,
-                                          oc_active_tick, NULL);
-    g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD, "on_call: →ACTIVE (%s, timer %dms)",
-                from_idle ? "initial, pending" : "rekey", g_cwid_interval_ms);
+    if (first_ms < g_cwid_interval_ms)
+        g_oc_timer_id = g_core->timer_create(first_ms, 0,
+                                              oc_resume_tick, NULL);
+    else
+        g_oc_timer_id = g_core->timer_create(g_cwid_interval_ms, 1,
+                                              oc_active_tick, NULL);
+    g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD, "on_call: →ACTIVE (%s, next ID due in %dms)",
+                from_idle ? "initial, pending" :
+                g_pending ? "rekey, overdue" : "rekey",
+                first_ms);
     publish_cwid_snapshot();
 }
 
