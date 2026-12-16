@@ -1788,8 +1788,15 @@ int main(int argc, char **argv)
          * queue: N items flushed (source=link)" cycles that chop
          * the bridged audio. */
         int ptt_held = kerchunk_core_get_ptt();
-        int cos_raw = (tx_trust_cos && !ptt_held) ? kerchunk_hid_read_cor() : 0;
-        int dtmf_active = ptt_held ? 0 : atomic_load(&g_tx_dtmf_active);
+        /* With software_relay on, PTT is held *because* we are
+         * relaying the user, so COS must keep being read while we
+         * transmit. Blanking it here ends the user's transmission
+         * one end_silence after we key up and the relay cycles. */
+        int relay_ok = g_audio_state.software_relay;
+        int cos_raw = (tx_trust_cos && (!ptt_held || relay_ok))
+                      ? kerchunk_hid_read_cor() : 0;
+        int dtmf_active = (ptt_held && !relay_ok)
+                          ? 0 : atomic_load(&g_tx_dtmf_active);
         int active_silence_before = kerchunk_txactivity_active_silence_ticks(&tx);
         int cos_flap_before = tx.cos_flapped_session;
         kerchunk_txact_event_t txev =
