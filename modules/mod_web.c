@@ -18,6 +18,7 @@
 #include "kerchunk_user.h"
 #include "kerchunk_queue.h"
 #include "mongoose.h"
+#include "web_session.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,6 +86,13 @@ static char g_static_dir[256] = "";
 static char g_tls_cert[256] = "";
 static char g_tls_key[256]  = "";
 static int  g_tls_active    = 0;
+
+/* Cookie login sessions: [web] session_ttl in seconds, 0 = Basic Auth only.
+ * See "Cookie login sessions" below. */
+static int                 g_session_ttl_s = 0;
+static web_session_store_t g_sessions;          /* web thread only */
+static web_throttle_t      g_login_throttle;    /* web thread only */
+static atomic_int          g_sessions_reset;    /* configure() -> web thread */
 
 /* Registration config */
 static int g_registration_enabled = 0;
@@ -655,28 +663,10 @@ static int check_admin_acl(struct mg_connection *c)
     return 0;
 }
 
-/* HTTP Basic Auth check for admin routes.
- * Uses Mongoose's mg_http_creds() to extract user/pass from Authorization header.
- * Returns 1 if authenticated, 0 if not. */
-static int check_basic_auth(struct mg_http_message *hm)
+/* Compare a username/password pair against [web] auth_user/auth_password
+ * in constant time. Returns 1 on match. */
+static int creds_match(const char *user, const char *pass)
 {
-    if (g_auth_password[0] == '\0') {
-        /* No password configured — only allow when binding to localhost */
-        if (strcmp(g_bind, "127.0.0.1") == 0 ||
-            strcmp(g_bind, "localhost") == 0 ||
-            strcmp(g_bind, "::1") == 0)
-            return 1;  /* localhost only */
-        g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
-                    "auth rejected: no password configured on non-localhost bind (%s)", g_bind);
-        return 0;  /* no password + public bind = deny */
-    }
-
-    char user[64] = "", pass[128] = "";
-    mg_http_creds(hm, user, sizeof(user), pass, sizeof(pass));
-
-    if (user[0] == '\0' && pass[0] == '\0')
-        return 0;  /* no credentials provided */
-
     size_t ulen = strlen(user);
     size_t alen = strlen(g_auth_user);
     size_t plen = strlen(pass);
@@ -691,6 +681,37 @@ static int check_basic_auth(struct mg_http_message *hm)
     int pass_ok = (plen == elen) & ct_compare(pass, g_auth_password, pcmp ? pcmp : 1);
 
     return user_ok && pass_ok;
+}
+
+static int bind_is_localhost(void)
+{
+    return strcmp(g_bind, "127.0.0.1") == 0 ||
+           strcmp(g_bind, "localhost") == 0 ||
+           strcmp(g_bind, "::1") == 0;
+}
+
+/* HTTP Basic Auth check for admin routes.
+ * Uses Mongoose's mg_http_creds() to extract user/pass from Authorization header.
+ * Returns 1 if the credentials match, 0 if they are wrong, and -1 if the
+ * request carries no credentials at all. */
+static int check_basic_auth(struct mg_http_message *hm)
+{
+    if (g_auth_password[0] == '\0') {
+        /* No password configured — only allow when binding to localhost */
+        if (bind_is_localhost())
+            return 1;  /* localhost only */
+        g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
+                    "auth rejected: no password configured on non-localhost bind (%s)", g_bind);
+        return -1;  /* no password + public bind = deny */
+    }
+
+    char user[64] = "", pass[128] = "";
+    mg_http_creds(hm, user, sizeof(user), pass, sizeof(pass));
+
+    if (user[0] == '\0' && pass[0] == '\0')
+        return -1;  /* no credentials provided */
+
+    return creds_match(user, pass);
 }
 
 /* Send 401 with WWW-Authenticate header for Basic Auth */
@@ -710,6 +731,250 @@ static void send_basic_auth_required(struct mg_connection *c, int is_api)
     }
 }
 
+/* ── Cookie login sessions ([web] session_ttl) ──
+ *
+ * With session_ttl unset or 0 the admin pages use HTTP Basic Auth only,
+ * exactly as before. With session_ttl set (e.g. "7d"), unauthenticated
+ * page loads redirect to /admin/login; a correct username and password
+ * there sets an HttpOnly, SameSite=Strict session cookie that lasts
+ * session_ttl. Basic Auth keeps working for scripts either way.
+ *
+ * Sessions live in memory, so a restart signs everyone out, as does a
+ * change to auth_user, auth_password or session_ttl. The store and the
+ * failed-login throttle are touched only on the web thread; configure()
+ * asks for a reset through g_sessions_reset. */
+
+static void client_key(struct mg_connection *c, char *out, size_t n)
+{
+    const uint8_t *ip = c->rem.addr.ip;
+    if (c->rem.is_ip6)
+        snprintf(out, n, "%x:%x:%x:%x:%x:%x:%x:%x",
+                 (ip[0]<<8)|ip[1], (ip[2]<<8)|ip[3],
+                 (ip[4]<<8)|ip[5], (ip[6]<<8)|ip[7],
+                 (ip[8]<<8)|ip[9], (ip[10]<<8)|ip[11],
+                 (ip[12]<<8)|ip[13], (ip[14]<<8)|ip[15]);
+    else
+        snprintf(out, n, "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
+}
+
+static void sessions_apply_reset(void)
+{
+    if (atomic_exchange(&g_sessions_reset, 0))
+        web_session_revoke_all(&g_sessions);
+}
+
+/* Copy the session token from the Cookie header. Returns 1 if present. */
+static int session_cookie(struct mg_http_message *hm, char *tok)
+{
+    struct mg_str *h = mg_http_get_header(hm, "Cookie");
+    if (!h) return 0;
+    return web_session_cookie_token(h->buf, h->len, tok);
+}
+
+/* Keep only a same-site admin path for the post-login redirect. Anything
+ * else (absolute URLs, "//host", odd characters, query strings) falls
+ * back to /admin/. */
+static void sanitize_next(const char *in, size_t len, char *out, size_t n)
+{
+    snprintf(out, n, "/admin/");
+    if (!in || len < 6 || len >= n || memcmp(in, "/admin", 6) != 0) return;
+    if (len > 6 && in[6] != '/') return;            /* e.g. /adminx */
+    if (memmem(in, len, "//", 2) || memmem(in, len, "..", 2)) return;
+    for (size_t i = 0; i < len; i++) {
+        char ch = in[i];
+        if (!(isalnum((unsigned char)ch) || ch == '/' || ch == '_' ||
+              ch == '-' || ch == '.'))
+            return;
+    }
+    if (len >= 12 && memcmp(in, "/admin/login", 12) == 0) return;
+    if (len >= 13 && memcmp(in, "/admin/logout", 13) == 0) return;
+    memcpy(out, in, len);
+    out[len] = '\0';
+}
+
+enum { ADMIN_AUTH_OK, ADMIN_AUTH_NONE, ADMIN_AUTH_BAD, ADMIN_AUTH_LOCKED };
+
+/* Decide whether an /admin request may proceed: a live session cookie or
+ * correct Basic Auth credentials. Wrong Basic Auth passwords count
+ * toward the per-address lockout. *via_cookie is set when the session
+ * cookie granted access; *retry_after is set for ADMIN_AUTH_LOCKED. */
+static int admin_authorize(struct mg_connection *c, struct mg_http_message *hm,
+                           int *via_cookie, int *retry_after)
+{
+    time_t now = time(NULL);
+    char tok[WEB_SESSION_TOKEN_LEN + 1];
+
+    *via_cookie = 0;
+    *retry_after = 0;
+    sessions_apply_reset();
+
+    if (g_session_ttl_s > 0 && session_cookie(hm, tok) &&
+        web_session_valid(&g_sessions, tok, now)) {
+        *via_cookie = 1;
+        return ADMIN_AUTH_OK;
+    }
+
+    int r = check_basic_auth(hm);
+    if (r < 0) return ADMIN_AUTH_NONE;
+
+    /* Credentials were sent: a locked-out address is refused even if
+     * they are right, so guessing gains nothing during the lockout. */
+    char key[48];
+    client_key(c, key, sizeof(key));
+    int wait = web_throttle_check(&g_login_throttle, key, now);
+    if (wait > 0) {
+        *retry_after = wait;
+        return ADMIN_AUTH_LOCKED;
+    }
+    if (r == 1) {
+        if (g_auth_password[0]) web_throttle_success(&g_login_throttle, key);
+        return ADMIN_AUTH_OK;
+    }
+
+    int lock = web_throttle_fail(&g_login_throttle, key, now);
+    if (lock > 0) {
+        g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
+                    "admin login: too many wrong passwords from %s, locked for %ds",
+                    key, lock);
+        *retry_after = lock;
+        return ADMIN_AUTH_LOCKED;
+    }
+    return ADMIN_AUTH_BAD;
+}
+
+static void send_auth_locked(struct mg_connection *c, int is_api, int retry_after)
+{
+    char hdrs[160];
+    snprintf(hdrs, sizeof(hdrs), "Retry-After: %d\r\nContent-Type: %s\r\n",
+             retry_after, is_api ? "application/json" : "text/plain");
+    if (is_api)
+        mg_http_reply(c, 429, hdrs,
+                      "{\"error\":\"Too many failed logins\",\"retry_after\":%d}",
+                      retry_after);
+    else
+        mg_http_reply(c, 429, hdrs,
+                      "Too many failed logins. Try again in %d seconds.\n",
+                      retry_after);
+}
+
+static void redirect_to(struct mg_connection *c, const char *location,
+                        const char *set_cookie)
+{
+    char hdrs[512];
+    snprintf(hdrs, sizeof(hdrs),
+             "Location: %s\r\n"
+             "Cache-Control: no-store\r\n"
+             "%s%s%s"
+             "Content-Type: text/plain\r\n",
+             location,
+             set_cookie ? "Set-Cookie: " : "",
+             set_cookie ? set_cookie : "",
+             set_cookie ? "\r\n" : "");
+    mg_http_reply(c, 303, hdrs, "See %s\n", location);
+}
+
+/* GET /admin/login — the login form (static_dir/admin/login.html). */
+static void handle_admin_login_page(struct mg_connection *c,
+                                    struct mg_http_message *hm)
+{
+    char tok[WEB_SESSION_TOKEN_LEN + 1];
+    sessions_apply_reset();
+    if (session_cookie(hm, tok) &&
+        web_session_valid(&g_sessions, tok, time(NULL))) {
+        redirect_to(c, "/admin/", NULL);   /* already signed in */
+        return;
+    }
+    if (!g_static_dir[0]) {
+        mg_http_reply(c, 404, "", "Not found\n");
+        return;
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/admin/login.html", g_static_dir);
+    struct mg_http_serve_opts opts = {
+        .extra_headers = "Cache-Control: no-store\r\n",
+    };
+    mg_http_serve_file(c, hm, path, &opts);
+}
+
+/* POST /admin/login — check the form's user/password, set the cookie. */
+static void handle_admin_login_post(struct mg_connection *c,
+                                    struct mg_http_message *hm)
+{
+    time_t now = time(NULL);
+    char key[48], next[128], loc[256];
+    client_key(c, key, sizeof(key));
+
+    char next_raw[128];
+    int nlen = mg_http_get_var(&hm->body, "next", next_raw, sizeof(next_raw));
+    sanitize_next(next_raw, nlen > 0 ? (size_t)nlen : 0, next, sizeof(next));
+
+    sessions_apply_reset();
+
+    int wait = web_throttle_check(&g_login_throttle, key, now);
+    if (wait > 0) {
+        snprintf(loc, sizeof(loc), "/admin/login?locked=%d&next=%s", wait, next);
+        redirect_to(c, loc, NULL);
+        return;
+    }
+
+    char user[64], pass[128];
+    if (mg_http_get_var(&hm->body, "user", user, sizeof(user)) < 0) user[0] = '\0';
+    if (mg_http_get_var(&hm->body, "password", pass, sizeof(pass)) < 0) pass[0] = '\0';
+
+    int ok = g_auth_password[0] != '\0' && creds_match(user, pass);
+    memset(pass, 0, sizeof(pass));
+
+    if (!ok) {
+        int lock = web_throttle_fail(&g_login_throttle, key, now);
+        g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
+                    "admin login failed from %s%s", key,
+                    lock > 0 ? " (locked out)" : "");
+        if (lock > 0)
+            snprintf(loc, sizeof(loc), "/admin/login?locked=%d&next=%s", lock, next);
+        else
+            snprintf(loc, sizeof(loc), "/admin/login?error=1&next=%s", next);
+        redirect_to(c, loc, NULL);
+        return;
+    }
+
+    uint8_t rnd[WEB_SESSION_RAND_BYTES];
+    char tok[WEB_SESSION_TOKEN_LEN + 1];
+    if (!mg_random(rnd, sizeof(rnd)) ||
+        web_session_create(&g_sessions, now, g_session_ttl_s, rnd, tok) != 0) {
+        g_core->log(KERCHUNK_LOG_ERROR, LOG_MOD,
+                    "admin login: could not create a session (no randomness)");
+        mg_http_reply(c, 500, "Content-Type: text/plain\r\n",
+                      "Could not create a session\n");
+        return;
+    }
+    memset(rnd, 0, sizeof(rnd));
+    web_throttle_success(&g_login_throttle, key);
+
+    char cookie[256];
+    snprintf(cookie, sizeof(cookie),
+             WEB_SESSION_COOKIE "=%s; Path=/admin; Max-Age=%d; HttpOnly; "
+             "SameSite=Strict%s",
+             tok, g_session_ttl_s, g_tls_active ? "; Secure" : "");
+    g_core->log(KERCHUNK_LOG_INFO, LOG_MOD,
+                "admin login from %s (session lasts %ds, %d active)",
+                key, g_session_ttl_s, web_session_count(&g_sessions, now));
+    redirect_to(c, next, cookie);
+}
+
+/* GET or POST /admin/logout — end this browser's session. */
+static void handle_admin_logout(struct mg_connection *c,
+                                struct mg_http_message *hm)
+{
+    char tok[WEB_SESSION_TOKEN_LEN + 1];
+    sessions_apply_reset();
+    if (session_cookie(hm, tok))
+        web_session_revoke(&g_sessions, tok);
+    char cookie[160];
+    snprintf(cookie, sizeof(cookie),
+             WEB_SESSION_COOKIE "=; Path=/admin; Max-Age=0; HttpOnly; "
+             "SameSite=Strict%s", g_tls_active ? "; Secure" : "");
+    redirect_to(c, "/admin/login?logged_out=1", cookie);
+}
 
 /* ── API dispatch ── */
 
@@ -2547,10 +2812,64 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
                 goto access_log_done;
             }
 
-            /* Check Basic Auth */
-            if (!check_basic_auth(hm)) {
-                send_basic_auth_required(c,
-                    mg_match(hm->uri, mg_str("/admin/api/#"), NULL) ? 1 : 0);
+            int is_admin_api = mg_match(hm->uri, mg_str("/admin/api/#"), NULL);
+
+            /* Login form and logout (only with [web] session_ttl set) */
+            if (g_session_ttl_s > 0 &&
+                mg_match(hm->uri, mg_str("/admin/login"), NULL)) {
+                if (mg_match(hm->method, mg_str("POST"), NULL))
+                    handle_admin_login_post(c, hm);
+                else
+                    handle_admin_login_page(c, hm);
+                goto access_log_done;
+            }
+            if (g_session_ttl_s > 0 &&
+                mg_match(hm->uri, mg_str("/admin/logout"), NULL)) {
+                handle_admin_logout(c, hm);
+                goto access_log_done;
+            }
+
+            /* Session cookie or Basic Auth */
+            int via_cookie = 0, retry_after = 0;
+            int auth = admin_authorize(c, hm, &via_cookie, &retry_after);
+            if (auth == ADMIN_AUTH_LOCKED) {
+                send_auth_locked(c, is_admin_api, retry_after);
+                goto access_log_done;
+            }
+            if (auth != ADMIN_AUTH_OK) {
+                char stale[WEB_SESSION_TOKEN_LEN + 1];
+                if (g_session_ttl_s > 0 && auth == ADMIN_AUTH_NONE &&
+                    !is_admin_api &&
+                    mg_match(hm->method, mg_str("GET"), NULL)) {
+                    /* Page load without credentials: go to the login form
+                     * and come back here afterwards. */
+                    char next[128], loc[160];
+                    sanitize_next(hm->uri.buf, hm->uri.len, next, sizeof(next));
+                    snprintf(loc, sizeof(loc), "/admin/login?next=%s", next);
+                    redirect_to(c, loc, NULL);
+                } else if (g_session_ttl_s > 0 && auth == ADMIN_AUTH_NONE &&
+                           session_cookie(hm, stale)) {
+                    /* Expired session: no Basic Auth challenge, so the
+                     * browser doesn't pop its password dialog over an
+                     * open dashboard. Reloading goes to the login form. */
+                    if (is_admin_api)
+                        mg_http_reply(c, 401, API_HEADERS,
+                                      "{\"error\":\"Session expired\"}");
+                    else
+                        mg_http_reply(c, 401, "Content-Type: text/plain\r\n",
+                                      "Session expired\n");
+                } else {
+                    send_basic_auth_required(c, is_admin_api);
+                }
+                goto access_log_done;
+            }
+
+            /* /admin/api/session — how this request was authenticated,
+             * so the pages can show a Log out button for cookie logins. */
+            if (mg_match(hm->uri, mg_str("/admin/api/session"), NULL)) {
+                mg_http_reply(c, 200, API_HEADERS,
+                              "{\"mode\":\"%s\",\"session_ttl\":%d}",
+                              via_cookie ? "cookie" : "basic", g_session_ttl_s);
                 goto access_log_done;
             }
 
@@ -3157,6 +3476,30 @@ static int web_configure(const kerchunk_config_t *cfg)
     if (v) snprintf(g_auth_password, sizeof(g_auth_password), "%s", v);
 
 
+
+    /* [web] session_ttl: cookie login lifetime ("7d", "12h", seconds).
+     * Unset/0/off keeps Basic Auth only. A change to the credentials or
+     * the lifetime signs out every session. */
+    {
+        static char prev_user[64] = "", prev_pass[128] = "";
+        static int  prev_ttl = 0;
+        int ttl = web_session_parse_ttl(kerchunk_config_get(cfg, "web", "session_ttl"));
+        if (ttl < 0) {
+            g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
+                        "session_ttl: invalid value, cookie login disabled");
+            ttl = 0;
+        }
+        if (ttl != prev_ttl || strcmp(prev_user, g_auth_user) != 0 ||
+            strcmp(prev_pass, g_auth_password) != 0)
+            atomic_store(&g_sessions_reset, 1);
+        prev_ttl = ttl;
+        snprintf(prev_user, sizeof(prev_user), "%s", g_auth_user);
+        snprintf(prev_pass, sizeof(prev_pass), "%s", g_auth_password);
+        g_session_ttl_s = ttl;
+        if (ttl > 0)
+            g_core->log(KERCHUNK_LOG_INFO, LOG_MOD,
+                        "cookie login enabled: sessions last %ds", ttl);
+    }
 
     v = kerchunk_config_get(cfg, "web", "public_only");
     g_public_only = (v && strcmp(v, "on") == 0);
