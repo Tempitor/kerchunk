@@ -52,6 +52,7 @@ static int g_tail_timer     = -1;
 static int g_hang_timer     = -1;
 static int g_tot_timer      = -1;
 static int g_debounce_timer = -1;
+static int g_rekey_timer    = -1;
 
 /* Config */
 static int g_tail_time_ms       = 2000;
@@ -59,6 +60,7 @@ static int g_hang_time_ms       = 500;
 static int g_tot_time_ms        = 180000;
 static int g_tot_warn_hz        = 440;
 static int g_cor_debounce_ms    = 150;
+static int g_rekey_debounce_ms  = 0;    /* TAIL_WAIT/HANG_WAIT rekey filter (0 = off) */
 static int g_require_id         = 0;
 static int g_software_relay     = 0;
 
@@ -153,6 +155,64 @@ static void debounce_expired(void *ud)
     start_receiving();
 }
 
+/*
+ * Rekey from TAIL_WAIT / HANG_WAIT back to RECEIVING. Restarts the TOT
+ * in both cases (previously only HANG_WAIT did, so a rekey inside the
+ * tail ran with no TOT armed).
+ */
+static void do_rekey(void)
+{
+    if (g_tail_timer >= 0) {
+        g_core->timer_cancel(g_tail_timer);
+        g_tail_timer = -1;
+    }
+    if (g_hang_timer >= 0) {
+        g_core->timer_cancel(g_hang_timer);
+        g_hang_timer = -1;
+    }
+    change_state(RPT_RECEIVING);
+    if (g_tot_timer >= 0)
+        g_core->timer_cancel(g_tot_timer);
+    g_tot_timer = -1;
+    if (!kerchunk_core_get_emergency())
+        g_tot_timer = g_core->timer_create(g_tot_time_ms, 0,
+                                            tot_expired, NULL);
+}
+
+/*
+ * Rekey debounce expired with COR still held: it's a real rekey, not a
+ * short COR blip (e.g. a full-duplex receiver briefly hearing our own
+ * transmitter, or a noise burst right after a QSO).
+ */
+static void rekey_expired(void *ud)
+{
+    (void)ud;
+    g_rekey_timer = -1;
+
+    switch (g_state) {
+    case RPT_TAIL_WAIT:
+    case RPT_HANG_WAIT:
+        g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD, "rekey debounce passed");
+        do_rekey();
+        break;
+    case RPT_IDLE:
+        /* Hang time ran out while we were debouncing. COR has now been
+         * held for at least rekey_debounce, and this is the same
+         * session, so go straight to RECEIVING. */
+        g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD,
+                    "rekey debounce passed after hang expired");
+        if (g_require_id && !g_caller_identified) {
+            g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
+                        "access denied — no identification");
+            break;
+        }
+        start_receiving();
+        break;
+    default:
+        break;
+    }
+}
+
 static void tot_expired(void *ud)
 {
     (void)ud;
@@ -208,26 +268,19 @@ static void on_cor_assert(const kerchevt_t *evt, void *ud)
         break;
 
     case RPT_TAIL_WAIT:
-        /* Rekey — cancel tail timer, back to receiving (already ID'd) */
-        if (g_tail_timer >= 0) {
-            g_core->timer_cancel(g_tail_timer);
-            g_tail_timer = -1;
-        }
-        change_state(RPT_RECEIVING);
-        break;
-
     case RPT_HANG_WAIT:
-        /* Rekey from hang — already identified in this session */
-        if (g_hang_timer >= 0) {
-            g_core->timer_cancel(g_hang_timer);
-            g_hang_timer = -1;
+        /* Rekey (already identified in this session). With
+         * rekey_debounce > 0, COR must stay up that long before we go
+         * back to RECEIVING; a shorter blip is dropped in on_cor_drop
+         * and the tail/hang timers keep running untouched. */
+        if (g_rekey_debounce_ms > 0) {
+            if (g_rekey_timer >= 0)
+                g_core->timer_cancel(g_rekey_timer);
+            g_rekey_timer = g_core->timer_create(
+                g_rekey_debounce_ms, 0, rekey_expired, NULL);
+        } else {
+            do_rekey();
         }
-        change_state(RPT_RECEIVING);
-        /* Restart TOT */
-        if (g_tot_timer >= 0)
-            g_core->timer_cancel(g_tot_timer);
-        g_tot_timer = g_core->timer_create(g_tot_time_ms, 0,
-                                            tot_expired, NULL);
         break;
 
     case RPT_RX_TIMEOUT:
@@ -248,6 +301,14 @@ static void on_cor_drop(const kerchevt_t *evt, void *ud)
         g_core->timer_cancel(g_debounce_timer);
         g_debounce_timer = -1;
         g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD, "kerchunk filtered");
+        return;
+    }
+
+    /* Same for a rekey blip during TAIL_WAIT / HANG_WAIT */
+    if (g_rekey_timer >= 0) {
+        g_core->timer_cancel(g_rekey_timer);
+        g_rekey_timer = -1;
+        g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD, "rekey blip filtered");
         return;
     }
 
@@ -338,6 +399,7 @@ static int repeater_configure(const kerchunk_config_t *cfg)
     g_hang_time_ms    = kerchunk_config_get_duration_ms(cfg, "repeater", "hang_time", 500);
     g_tot_time_ms     = kerchunk_config_get_duration_ms(cfg, "repeater", "timeout_time", 180000);
     g_cor_debounce_ms = kerchunk_config_get_duration_ms(cfg, "repeater", "cor_debounce", 150);
+    g_rekey_debounce_ms = kerchunk_config_get_duration_ms(cfg, "repeater", "rekey_debounce", 0);
 
     /* Validate ranges */
     if (g_tail_time_ms < 0)    g_tail_time_ms = 0;
@@ -354,6 +416,8 @@ static int repeater_configure(const kerchunk_config_t *cfg)
     if (g_tot_time_ms > 600000) g_tot_time_ms = 600000;
     if (g_cor_debounce_ms < 0)  g_cor_debounce_ms = 0;
     if (g_cor_debounce_ms > 5000) g_cor_debounce_ms = 5000;
+    if (g_rekey_debounce_ms < 0)    g_rekey_debounce_ms = 0;
+    if (g_rekey_debounce_ms > 5000) g_rekey_debounce_ms = 5000;
 
     const char *ri = kerchunk_config_get(cfg, "repeater", "require_identification");
     g_require_id = (ri && strcmp(ri, "on") == 0);
@@ -362,9 +426,10 @@ static int repeater_configure(const kerchunk_config_t *cfg)
     g_software_relay = (sr && strcmp(sr, "on") == 0);
 
     g_core->log(KERCHUNK_LOG_INFO, LOG_MOD,
-                "tail=%dms hang=%dms tot=%dms debounce=%dms require_id=%s",
+                "tail=%dms hang=%dms tot=%dms debounce=%dms rekey_debounce=%dms require_id=%s",
                 g_tail_time_ms, g_hang_time_ms, g_tot_time_ms,
-                g_cor_debounce_ms, g_require_id ? "on" : "off");
+                g_cor_debounce_ms, g_rekey_debounce_ms,
+                g_require_id ? "on" : "off");
     return 0;
 }
 
@@ -381,6 +446,9 @@ static void repeater_unload(void)
     if (g_hang_timer >= 0)      g_core->timer_cancel(g_hang_timer);
     if (g_tot_timer >= 0)       g_core->timer_cancel(g_tot_timer);
     if (g_debounce_timer >= 0)  g_core->timer_cancel(g_debounce_timer);
+    if (g_rekey_timer >= 0)     g_core->timer_cancel(g_rekey_timer);
+    g_tail_timer = g_hang_timer = g_tot_timer = -1;
+    g_debounce_timer = g_rekey_timer = -1;
 
     /* Release PTT if we hold it. start_receiving() asserts PTT on COR
      * and it's normally released on the transition back to IDLE. If
@@ -415,7 +483,8 @@ usage:
         "    TIMEOUT occurs when TOT fires (user held PTT too long).\n"
         "    Closed repeater requires CTCSS/DCS or DTMF login before access.\n\n"
         "Config: [repeater] tail_time, hang_time, timeout_time,\n"
-        "        cor_debounce, require_identification, software_relay\n");
+        "        cor_debounce, rekey_debounce, require_identification,\n"
+        "        software_relay\n");
     resp_str(r, "error", "usage: repeater [help]");
     resp_finish(r);
     return -1;

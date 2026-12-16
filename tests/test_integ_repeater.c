@@ -200,6 +200,68 @@ void test_integ_repeater(void)
     if (g_hang_timer >= 0)
         mock_fire_timer(g_hang_timer);
 
+    /* ── rekey_debounce (TAIL_WAIT / HANG_WAIT rekey filter) ── */
+    test_begin("repeater: rekey_debounce defaults to 0 (immediate rekey)");
+    test_assert(g_rekey_debounce_ms == 0, "default should be 0");
+    test_end();
+
+    g_rekey_debounce_ms = 1000;
+
+    test_begin("repeater: rekey_debounce filters a blip in TAIL_WAIT");
+    reset_track();
+    mock_fire_simple(KERCHEVT_COR_ASSERT);
+    mock_fire_timer(g_debounce_timer);
+    mock_fire_simple(KERCHEVT_COR_DROP);
+    test_assert(g_state == RPT_TAIL_WAIT, "setup failed");
+    {
+        int tail = g_tail_timer;
+        mock_fire_simple(KERCHEVT_COR_ASSERT);        /* blip starts */
+        test_assert(g_state == RPT_TAIL_WAIT, "rekey taken before debounce");
+        test_assert(g_rekey_timer >= 0, "rekey debounce timer not armed");
+        mock_fire_simple(KERCHEVT_COR_DROP);          /* blip ends early */
+        test_assert(g_rekey_timer < 0, "rekey timer not cancelled");
+        test_assert(g_state == RPT_TAIL_WAIT, "blip changed state");
+        test_assert(mock_timer_active(tail), "tail timer should keep running");
+    }
+    test_end();
+
+    test_begin("repeater: rekey_debounce accepts a held rekey in TAIL_WAIT");
+    mock_fire_simple(KERCHEVT_COR_ASSERT);
+    test_assert(g_state == RPT_TAIL_WAIT, "rekey taken before debounce");
+    mock_fire_timer(g_rekey_timer);                   /* COR held long enough */
+    test_assert(g_state == RPT_RECEIVING, "not RECEIVING after debounce");
+    test_assert(g_tail_timer < 0, "tail timer not cancelled");
+    test_assert(g_tot_timer >= 0, "TOT not restarted on rekey from tail");
+    test_end();
+
+    test_begin("repeater: rekey_debounce in HANG_WAIT");
+    mock_fire_simple(KERCHEVT_COR_DROP);              /* → TAIL_WAIT */
+    mock_fire_timer(g_tail_timer);                    /* → HANG_WAIT */
+    test_assert(g_state == RPT_HANG_WAIT, "setup failed");
+    mock_fire_simple(KERCHEVT_COR_ASSERT);
+    test_assert(g_state == RPT_HANG_WAIT, "rekey taken before debounce");
+    mock_fire_timer(g_rekey_timer);
+    test_assert(g_state == RPT_RECEIVING, "not RECEIVING after debounce");
+    test_assert(g_hang_timer < 0, "hang timer not cancelled");
+    test_end();
+
+    test_begin("repeater: rekey_debounce passes after hang expired");
+    mock_fire_simple(KERCHEVT_COR_DROP);
+    mock_fire_timer(g_tail_timer);                    /* → HANG_WAIT */
+    mock_fire_simple(KERCHEVT_COR_ASSERT);            /* debounce pending */
+    mock_fire_timer(g_hang_timer);                    /* → IDLE meanwhile */
+    test_assert(g_state == RPT_IDLE, "setup failed");
+    mock_fire_timer(g_rekey_timer);
+    test_assert(g_state == RPT_RECEIVING,
+                "held COR should resume the session after hang expiry");
+    test_end();
+
+    /* Clean up */
+    mock_fire_simple(KERCHEVT_COR_DROP);
+    if (g_tail_timer >= 0) mock_fire_timer(g_tail_timer);
+    if (g_hang_timer >= 0) mock_fire_timer(g_hang_timer);
+    g_rekey_debounce_ms = 0;
+
     mod_repeater.unload();
 
     /* ════════════════════════════════════════════════════════════════
