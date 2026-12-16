@@ -210,8 +210,34 @@ static void test_throttle(void)
           "locked client survives table pressure");
 }
 
+static void test_bearer(void)
+{
+    const char *key = "0123456789abcdefXYZ";
+#define B(h) web_bearer_matches((h), strlen(h), key)
+    CHECK(B("Bearer 0123456789abcdefXYZ") == 1, "exact bearer key matches");
+    CHECK(B("bearer 0123456789abcdefXYZ") == 1, "scheme is case-insensitive");
+    CHECK(B("  Bearer   0123456789abcdefXYZ  ") == 1, "surrounding spaces ignored");
+    CHECK(B("Bearer 0123456789abcdefXY") == 0, "short key rejected");
+    CHECK(B("Bearer 0123456789abcdefXYZZ") == 0, "long key rejected");
+    CHECK(B("Bearer 0123456789abcdefXYz") == 0, "key is case-sensitive");
+    CHECK(B("Basic 0123456789abcdefXYZ") == 0, "other scheme rejected");
+    CHECK(B("Bearer0123456789abcdefXYZ") == 0, "missing space rejected");
+    CHECK(B("Bearer ") == 0, "empty token rejected");
+    CHECK(B("") == 0, "empty header rejected");
+#undef B
+    CHECK(web_bearer_matches("Bearer short", 12, "short") == 0,
+          "configured key under the minimum never matches");
+    CHECK(web_bearer_matches("Bearer ", 7, "") == 0, "empty key never matches");
+    CHECK(web_bearer_matches(NULL, 0, key) == 0, "NULL header");
+    /* Header not NUL-terminated: len bounds the read. */
+    char buf[64];
+    memcpy(buf, "Bearer 0123456789abcdefXYZ!!!!", 30);
+    CHECK(web_bearer_matches(buf, 26, key) == 1, "length-bounded header");
+}
+
 int main(void)
 {
+    test_bearer();
     test_parse_ttl();
     test_sessions();
     test_cookie();
