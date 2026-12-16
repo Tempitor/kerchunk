@@ -232,6 +232,18 @@ cwid_freq = 800                  ; CW tone frequency (Hz)
 ;                  audio WebSocket (full PTT support)
 ;
 ; Admin paths (/admin/*) require HTTP Basic Auth (auth_user + auth_password).
+;
+; session_ttl: Optional login form with a session cookie, so the browser
+; stops re-asking for the password. Set a lifetime such as 12h or 7d
+; (max 30d); unset or 0 keeps Basic Auth only. Sign-in is at /admin/login
+; and pages get a Log out button. The cookie is HttpOnly, SameSite=Strict,
+; and Secure when tls_cert is set. Sessions are kept in memory: a restart,
+; or a change to auth_user, auth_password or session_ttl, signs everyone
+; out. Basic Auth keeps working for scripts. Five wrong passwords from one
+; address lock it out for 60s, doubling up to 15 min (form and Basic Auth).
+; If /admin/ is reachable from the internet, use TLS, admin_acl or a VPN,
+; and a shorter session_ttl: anyone holding a signed-in device has admin
+; access until the session ends.
 ; Public paths have zero auth and do not expose sensitive data (API keys, etc).
 ;
 ; admin_acl: Comma-separated CIDR list for admin access. Clients outside
@@ -252,6 +264,7 @@ cwid_freq = 800                  ; CW tone frequency (Hz)
 ; bind = 127.0.0.1              ; Use 0.0.0.0 for IPv4, :: for IPv6/dual-stack
 ; auth_user = admin              ; HTTP Basic Auth username for /admin/
 ; auth_password =                ; HTTP Basic Auth password for /admin/
+; session_ttl = 0                ; Cookie login lifetime, e.g. 7d (0 = Basic Auth only)
 ; admin_acl =                    ; CIDR list for admin IP restriction (empty = allow all)
 ; public_only = off              ; Block all /admin/ access (public site only)
 ; static_dir = /usr/share/kerchunk/web  ; Path to HTML/JS/CSS files
