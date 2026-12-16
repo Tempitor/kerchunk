@@ -1005,11 +1005,16 @@ static kerchunk_audio_state_t g_audio_state = {
     .relay_cos      = 1,
 };
 
+/* 1 while mod_repeater is RECEIVING (0 until it reports a state).
+ * Feeds the TX-activity detector's accepted-over window. */
+static int g_rpt_receiving;
+
 /* Track mod_repeater's FSM for the relay gate (state 1 = RECEIVING). */
 static void relay_gate_on_rx_state(const kerchevt_t *evt, void *ud)
 {
     (void)ud;
     g_audio_state.relay_gate = (evt->state.new_state == 1);
+    g_rpt_receiving = (evt->state.new_state == 1);
 }
 
 /* TX-activity atomic — written by audio thread, read by main thread.
@@ -1751,14 +1756,24 @@ int main(int argc, char **argv)
         tx_dtmf_grace_ms       / 20,
         tx_trust_cos);
 
+    /* Accepted-over end silence: once mod_repeater is RECEIVING, a
+     * dropout up to this long stays inside the same over (weak, fading
+     * stations). Key-ups not yet accepted keep end_silence_ms, so short
+     * COS blips are still split. 0 = off (default). */
+    int tx_end_silence_rx_ms = kerchunk_config_get_duration_ms(cfg,
+                                "txactivity", "end_silence_rx_ms", 0);
+    if (tx_end_silence_rx_ms < 0)    tx_end_silence_rx_ms = 0;
+    if (tx_end_silence_rx_ms > 5000) tx_end_silence_rx_ms = 5000;
+    kerchunk_txactivity_set_rx_silence(&tx, tx_end_silence_rx_ms / 20);
+
     KERCHUNK_LOG_I(LOG_MOD,
         "TX-activity: end_silence=%dms (%d ticks) "
         "end_silence_dtmf=%dms (%d ticks) "
-        "dtmf_grace=%dms (%d ticks) trust_cos=%d",
+        "dtmf_grace=%dms (%d ticks) trust_cos=%d end_silence_rx=%dms",
         tx_end_silence_ms, tx.end_silence_ticks,
         tx_end_silence_dtmf_ms, tx.end_silence_dtmf_ticks,
         tx_dtmf_grace_ms, tx.dtmf_grace_ticks,
-        tx_trust_cos);
+        tx_trust_cos, tx.end_silence_rx_ticks * 20);
 
 
     /* ── Main loop: 20ms tick — timers, socket, COR, config ── */
@@ -1822,6 +1837,7 @@ int main(int argc, char **argv)
                           ? 0 : atomic_load(&g_tx_dtmf_active);
         /* Raw COS for relay_mute_nocor (1 when COS isn't trusted). */
         g_audio_state.relay_cos = tx_trust_cos ? cos_raw : 1;
+        tx.accepted = g_rpt_receiving;
         int active_silence_before = kerchunk_txactivity_active_silence_ticks(&tx);
         int cos_flap_before = tx.cos_flapped_session;
         kerchunk_txact_event_t txev =
@@ -1868,6 +1884,10 @@ int main(int argc, char **argv)
             KERCHUNK_LOG_I(LOG_MOD,
                 "TX end: silent for %d ticks (%d ms, mode=%s)",
                 active_silence_before, active_silence_before * 20,
+                (tx.end_silence_rx_ticks > 0 &&
+                 active_silence_before == tx.end_silence_rx_ticks &&
+                 active_silence_before > tx.end_silence_ticks)
+                    ? "accepted" :
                 (active_silence_before == tx.end_silence_dtmf_ticks)
                     ? "dtmf-patient" : "voice");
             kerchunk_core_set_cor(0);

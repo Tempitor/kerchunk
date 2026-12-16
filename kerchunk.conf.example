@@ -230,6 +230,10 @@ cwid_freq = 800                  ; CW tone frequency (Hz)
 [txactivity]
 ; end_silence_ms       = 300       ; pure-voice unkey latency
 ; end_silence_dtmf_ms  = 1000      ; mid-DTMF inter-tone tolerance
+; end_silence_rx_ms    = 0         ; once the repeater accepted the key-up
+;                                  ; (RECEIVING), bridge dropouts up to this
+;                                  ; long (e.g. 400ms for weak, fading users).
+;                                  ; Unaccepted key-ups keep end_silence_ms.
 ; dtmf_grace_ms        = 3000      ; how long after last tone we stay patient
 ; trust_cos_bit        = 1         ; set 0 for radios whose COS bit is unreliable
 

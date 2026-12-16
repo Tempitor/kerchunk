@@ -29,17 +29,29 @@ void kerchunk_txactivity_init(kerchunk_txactivity_t *s,
     s->dtmf_seen_ago = INT_MAX / 2;  /* "very long ago" — voice mode at start */
 }
 
+void kerchunk_txactivity_set_rx_silence(kerchunk_txactivity_t *s,
+                                        int end_silence_rx_ticks)
+{
+    if (!s) return;
+    if (end_silence_rx_ticks < 0) end_silence_rx_ticks = 0;
+    s->end_silence_rx_ticks = end_silence_rx_ticks;
+}
+
 int kerchunk_txactivity_active_silence_ticks(const kerchunk_txactivity_t *s)
 {
     if (!s) return 0;
+    int base = s->end_silence_ticks;
     /* Extend to the dtmf-patient window whenever EITHER:
      *   - we're within dtmf_grace of the last DTMF tone (original reason), or
      *   - the COS bit has flapped 0→1 during this session (Retevis-class
      *     CTCSS decoder losing lock on voice pauses — once observed, pin
      *     the longer window for the rest of the session). */
     if (s->dtmf_seen_ago < s->dtmf_grace_ticks || s->cos_flapped_session)
-        return s->end_silence_dtmf_ticks;
-    return s->end_silence_ticks;
+        base = s->end_silence_dtmf_ticks;
+    /* Accepted over: bridge dropouts up to end_silence_rx. */
+    if (s->accepted && s->end_silence_rx_ticks > base)
+        base = s->end_silence_rx_ticks;
+    return base;
 }
 
 kerchunk_txact_event_t

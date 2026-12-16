@@ -676,6 +676,7 @@ mask.
 |-----|------|---------|-------------|
 | `end_silence_ms` | ms | `300` | Voice-mode unkey latency. All inputs must be quiet this long before TX_END fires. |
 | `end_silence_dtmf_ms` | ms | `1000` | DTMF-mode silence window (longer to absorb inter-tone gaps on tight-squelch radios). |
+| `end_silence_rx_ms` | ms | `0` | Minimum silence once the repeater has accepted the key-up (RECEIVING). Bridges short dropouts from weak, fading stations; unaccepted key-ups keep `end_silence_ms`. 0 = off. |
 | `dtmf_grace_ms` | ms | `3000` | How long after the last DTMF tone we stay in DTMF-patient mode. |
 | `trust_cos_bit` | on/off | `on` | Set off for radios whose COS bit lies; falls back to dtmf_active only. |
 

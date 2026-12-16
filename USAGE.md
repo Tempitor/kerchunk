@@ -516,6 +516,7 @@ Order matters for dependencies:
 | --- | --- | --- |
 | `end_silence_ms` | `300` | Voice-mode unkey latency: all inputs quiet this long before TX_END fires |
 | `end_silence_dtmf_ms` | `1000` | DTMF-mode silence window (longer to absorb inter-tone gaps on tight-squelch radios) |
+| `end_silence_rx_ms` | `0` | Minimum silence once mod_repeater has accepted the key-up (RECEIVING), e.g. `400ms`. Weak, fading stations stay in the same over across short dropouts instead of falling into the tail and `rekey_debounce`. Key-ups not yet accepted (short COS blips) still end after `end_silence_ms`. 0 = off |
 | `dtmf_grace_ms` | `3000` | How long after the last DTMF tone we stay in DTMF-patient mode |
 | `trust_cos_bit` | `on` | Set off for radios whose COS bit lies; falls back to dtmf_active only |
 
