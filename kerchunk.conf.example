@@ -623,6 +623,10 @@ time_skew = 1                    ; Accept +/- N time steps (each 30s)
 ;                                ; dcs_detect, dtmf_digit, dtmf_end, queue_drain,
 ;                                ; queue_complete, queue_preempted, vcor_assert,
 ;                                ; vcor_drop, heartbeat, config_reload, shutdown
+; sources = asr                  ; Optional: only send announcement events from
+;                                ; these sources (comma-separated: asr, cwid,
+;                                ; courtesy, time, weather, nws, tts, ...).
+;                                ; Empty = all. Other events are not filtered.
 ; timeout_ms = 5s                ; HTTP request timeout
 ; retry_count = 2                ; Retry failed requests (0 = no retry)
 
