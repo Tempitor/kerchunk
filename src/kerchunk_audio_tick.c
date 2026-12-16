@@ -78,14 +78,28 @@ void kerchunk_audio_tick_rx(kerchunk_audio_state_t *s,
 
     /* ── 3. Detect COR drop → start drain countdown.
      *       Only applies in software-relay mode; on hardware relay
-     *       the radio handles its own tail. */
-    if (s->software_relay && s->relay_was_active && !relay_active) {
+     *       the radio handles its own tail.
+     *
+     *       Relay muting (both off by default = relay on relay_active):
+     *       - relay_mute_rekey: only relay while mod_repeater is
+     *         RECEIVING. A COR in TAIL/HANG that rekey_debounce has not
+     *         accepted yet (e.g. the receiver briefly hearing our own
+     *         TX) stays muted instead of being retransmitted.
+     *       - relay_mute_nocor: also require the raw COS bit right now.
+     *         relay_active stays up for end_silence (or the longer
+     *         DTMF-patient window) after COS drops; with unsquelched RX
+     *         audio that window is pure squelch noise. */
+    const int relay_now = relay_active &&
+                          (s->relay_gate || !s->relay_mute_rekey) &&
+                          (s->relay_cos || !s->relay_mute_nocor);
+    if (s->software_relay && s->relay_was_relaying && !relay_now) {
         s->relay_drain = (sample_rate * s->relay_drain_ms) / 1000;
     }
 
     /* ── 4. Update relay_was_active for next tick's edge detect.
      *       Must happen AFTER steps 1 and 3 read it. */
     s->relay_was_active = relay_active;
+    s->relay_was_relaying = relay_now;
 
     /* ── 5. Relay decision: retransmit RX audio with TX encoder.
      *       Don't relay while queue is transmitting — any COR during
@@ -95,7 +109,7 @@ void kerchunk_audio_tick_rx(kerchunk_audio_state_t *s,
      *       (playback_pending never reaches 0). */
     const int do_relay = s->software_relay && ptt_held &&
                          !s->queue_ptt &&
-                         (relay_active || s->relay_drain > 0);
+                         (relay_now || s->relay_drain > 0);
 
     if (do_relay && nread > 0 && frame &&
         play_writable >= (size_t)nread) {
@@ -105,7 +119,7 @@ void kerchunk_audio_tick_rx(kerchunk_audio_state_t *s,
          * captured audio is below noise floor, speech has ended —
          * skip remaining drain so courtesy tone plays immediately
          * instead of waiting the full relay_drain period. */
-        if (!relay_active && s->relay_drain > 0) {
+        if (!relay_now && s->relay_drain > 0) {
             s->relay_drain -= nread;
             int64_t pwr = 0;
             for (int k = 0; k < nread; k++)

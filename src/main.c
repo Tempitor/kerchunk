@@ -1001,7 +1001,16 @@ typedef struct {
 static kerchunk_audio_state_t g_audio_state = {
     .relay_drain_ms = 500,  /* config default, overridden in configure() */
     .tx_tail_rem    = -1,   /* -1 = idle (not in tail countdown) */
+    .relay_gate     = 1,    /* open until mod_repeater reports a state */
+    .relay_cos      = 1,
 };
+
+/* Track mod_repeater's FSM for the relay gate (state 1 = RECEIVING). */
+static void relay_gate_on_rx_state(const kerchevt_t *evt, void *ud)
+{
+    (void)ud;
+    g_audio_state.relay_gate = (evt->state.new_state == 1);
+}
 
 /* TX-activity atomic — written by audio thread, read by main thread.
  * Together with the raw HID COS bit it drives the fused presence
@@ -1604,6 +1613,20 @@ int main(int argc, char **argv)
     if (g_audio_state.relay_drain_ms < 0) g_audio_state.relay_drain_ms = 0;
     if (g_audio_state.relay_drain_ms > 5000) g_audio_state.relay_drain_ms = 5000;
 
+    /* Relay muting (software_relay only, both default off). */
+    const char *rmr = kerchunk_config_get(cfg, "repeater", "relay_mute_rekey");
+    g_audio_state.relay_mute_rekey = (rmr && strcmp(rmr, "on") == 0);
+    const char *rmn = kerchunk_config_get(cfg, "repeater", "relay_mute_nocor");
+    g_audio_state.relay_mute_nocor = (rmn && strcmp(rmn, "on") == 0);
+    static int relay_gate_subscribed;
+    if (!relay_gate_subscribed) {
+        kerchevt_subscribe(KERCHEVT_RX_STATE_CHANGE, relay_gate_on_rx_state, NULL);
+        relay_gate_subscribed = 1;
+    }
+    KERCHUNK_LOG_I(LOG_MOD, "relay_mute_rekey=%s relay_mute_nocor=%s",
+                   g_audio_state.relay_mute_rekey ? "on" : "off",
+                   g_audio_state.relay_mute_nocor ? "on" : "off");
+
     KERCHUNK_LOG_I(LOG_MOD, "tx_delay=%dms tx_tail=%dms software_relay=%s "
                  "relay_drain=%dms",
                  g_audio_state.tx_delay_ms, g_audio_state.tx_tail_ms, g_audio_state.software_relay ? "on" : "off",
@@ -1797,6 +1820,8 @@ int main(int argc, char **argv)
                       ? kerchunk_hid_read_cor() : 0;
         int dtmf_active = (ptt_held && !relay_ok)
                           ? 0 : atomic_load(&g_tx_dtmf_active);
+        /* Raw COS for relay_mute_nocor (1 when COS isn't trusted). */
+        g_audio_state.relay_cos = tx_trust_cos ? cos_raw : 1;
         int active_silence_before = kerchunk_txactivity_active_silence_ticks(&tx);
         int cos_flap_before = tx.cos_flapped_session;
         kerchunk_txact_event_t txev =

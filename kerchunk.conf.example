@@ -162,6 +162,15 @@ relay_drain = 500ms              ; continue relaying after COR drop (0-5s)
 ;                                ; Prevents cutting off speech mid-word. Audio in
 ;                                ; the playback buffer also drains fully before PTT
 ;                                ; releases regardless of this timer.
+; relay_mute_rekey = off         ; on: relay only while mod_repeater is RECEIVING.
+;                                ; A COR during tail/hang is not retransmitted until
+;                                ; rekey_debounce accepts it (stops a full-duplex
+;                                ; radio that briefly hears its own TX from relaying
+;                                ; that noise). Needs rekey_debounce > 0 to matter.
+; relay_mute_nocor = off         ; on: relay only while the raw COS bit is on.
+;                                ; Mutes the end_silence / DTMF-patient wait after
+;                                ; COS drops, i.e. the squelch tail when RX audio
+;                                ; is unsquelched (discriminator / RXD LOW).
 
 ; Closed repeater: require caller identification before allowing relay.
 ; When on, COR debounce is extended to at least 500ms for tone detection.
