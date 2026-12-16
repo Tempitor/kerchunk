@@ -495,6 +495,7 @@ Order matters for dependencies:
 | `hang_time` | `500` | Hang time after tail before idle, in ms |
 | `timeout_time` | `180000` | Time-out timer (3 min max continuous TX), in ms |
 | `cor_debounce` | `150` | Kerchunk filter debounce, in ms (0 to disable) |
+| `rekey_debounce` | `0` | Rekey filter during tail/hang, in ms (0 to disable, max 5000). COR must be held this long to re-enter RECEIVING |
 | `tx_delay` | `100` | Silence after PTT assert before audio, in ms |
 | `tx_tail` | `200ms` | Silence after audio before PTT release |
 | `software_relay` | `off` | Relay RX audio to TX in software |

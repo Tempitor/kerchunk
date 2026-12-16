@@ -652,6 +652,7 @@ Controls the IDLE/RECEIVING/TAIL_WAIT/HANG_WAIT/TIMEOUT RX state machine and clo
 | `hang_time` | ms | `500` | Hang timer (PTT held for quick rekey) |
 | `timeout_time` | ms | `180000` | Time-out timer (3 min max) |
 | `cor_debounce` | ms | `150` | Kerchunk filter (0 to disable) |
+| `rekey_debounce` | ms | `0` | Rekey filter during tail/hang (0 to disable) |
 | `tx_delay` | ms | `100` | Silence after PTT assert before audio |
 | `tx_tail` | ms | `200` | Silence after audio before PTT release |
 | `software_relay` | on/off | `off` | Relay RX audio to TX in software |

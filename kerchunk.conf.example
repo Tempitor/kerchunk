@@ -143,6 +143,10 @@ tail_time = 2s                   ; Tail hang time after COR drop
 hang_time = 500ms                ; Hang time after tail before idle
 timeout_time = 3m                ; Time-Out Timer — max TX duration
 cor_debounce = 150ms             ; COR debounce / kerchunk filter
+; rekey_debounce = 0             ; Rekey filter in tail/hang (0 = off, max 5s).
+;                                ; COR must stay up this long before a rekey
+;                                ; during TAIL_WAIT/HANG_WAIT counts; shorter
+;                                ; blips are ignored and the tail keeps running.
 tx_delay = 100ms                 ; Silence after PTT assert before audio
 tx_tail = 200ms                  ; Silence after audio before PTT release
 ; cor_drop_hold = 1s             ; DEPRECATED — use [txactivity] end_silence_ms.
