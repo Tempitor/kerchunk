@@ -385,6 +385,109 @@ void test_audio_tick_rx(void)
     }
     test_end();
 
+    /* 11. Relay mutes are off by default: relay follows relay_active. */
+    test_begin("tick_rx: relay mutes off = relay on relay_active");
+    {
+        kerchunk_audio_state_t s;
+        kerchunk_audio_tick_rx_state_t rx;
+        init_state(&s, &rx, 1);
+        s.relay_gate = 0;          /* would mute if relay_mute_rekey on */
+        s.relay_cos  = 0;          /* would mute if relay_mute_nocor on */
+        plcode_dtmf_dec_t *dec = new_decoder(rate);
+        int16_t *sp = calloc(fs, sizeof(int16_t));
+        gen_speech_like(sp, fs);
+        kerchunk_audio_tick_rx_out_t out;
+        kerchunk_audio_tick_rx(&s, &rx, dec, sp, fs, 1, 1,
+                               KERCHUNK_AUDIO_RING_MASK, rate, &out);
+        test_assert(out.relay_write == 1, "relay should pass with mutes off");
+        plcode_dtmf_dec_destroy(dec);
+        free(sp);
+    }
+    test_end();
+
+    /* 12. relay_mute_rekey: muted until mod_repeater is RECEIVING. */
+    test_begin("tick_rx: relay_mute_rekey mutes until RECEIVING");
+    {
+        kerchunk_audio_state_t s;
+        kerchunk_audio_tick_rx_state_t rx;
+        init_state(&s, &rx, 1);
+        s.relay_mute_rekey = 1;
+        s.relay_cos  = 1;
+        s.relay_gate = 0;          /* TAIL/HANG, rekey debounce pending */
+        plcode_dtmf_dec_t *dec = new_decoder(rate);
+        int16_t *sp = calloc(fs, sizeof(int16_t));
+        gen_speech_like(sp, fs);
+        kerchunk_audio_tick_rx_out_t out;
+        kerchunk_audio_tick_rx(&s, &rx, dec, sp, fs, 1, 1,
+                               KERCHUNK_AUDIO_RING_MASK, rate, &out);
+        test_assert(out.relay_write == 0, "relayed before rekey accepted");
+        test_assert(s.relay_drain == 0, "drain started while muted");
+        s.relay_gate = 1;          /* rekey accepted → RECEIVING */
+        kerchunk_audio_tick_rx(&s, &rx, dec, sp, fs, 1, 1,
+                               KERCHUNK_AUDIO_RING_MASK, rate, &out);
+        test_assert(out.relay_write == 1, "not relayed in RECEIVING");
+        plcode_dtmf_dec_destroy(dec);
+        free(sp);
+    }
+    test_end();
+
+    /* 13. relay_mute_rekey: leaving RECEIVING starts the normal drain. */
+    test_begin("tick_rx: relay_mute_rekey gate close starts drain");
+    {
+        kerchunk_audio_state_t s;
+        kerchunk_audio_tick_rx_state_t rx;
+        init_state(&s, &rx, 1);
+        s.relay_mute_rekey = 1;
+        s.relay_cos  = 1;
+        s.relay_gate = 1;
+        s.relay_drain_ms = 200;
+        plcode_dtmf_dec_t *dec = new_decoder(rate);
+        int16_t *sp = calloc(fs, sizeof(int16_t));
+        gen_speech_like(sp, fs);
+        kerchunk_audio_tick_rx_out_t out;
+        kerchunk_audio_tick_rx(&s, &rx, dec, sp, fs, 1, 1,
+                               KERCHUNK_AUDIO_RING_MASK, rate, &out);
+        s.relay_gate = 0;
+        kerchunk_audio_tick_rx(&s, &rx, dec, sp, fs, 1, 1,
+                               KERCHUNK_AUDIO_RING_MASK, rate, &out);
+        test_assert(s.relay_drain == (rate * 200) / 1000 - fs,
+            "drain should start on the gate-close edge");
+        plcode_dtmf_dec_destroy(dec);
+        free(sp);
+    }
+    test_end();
+
+    /* 14. relay_mute_nocor: muted while raw COS is off, even though
+     *     relay_active is still held by end_silence. */
+    test_begin("tick_rx: relay_mute_nocor mutes when raw COS drops");
+    {
+        kerchunk_audio_state_t s;
+        kerchunk_audio_tick_rx_state_t rx;
+        init_state(&s, &rx, 1);
+        s.relay_mute_nocor = 1;
+        s.relay_gate = 1;
+        s.relay_cos  = 1;
+        s.relay_drain_ms = 0;
+        plcode_dtmf_dec_t *dec = new_decoder(rate);
+        int16_t *sp = calloc(fs, sizeof(int16_t));
+        gen_speech_like(sp, fs);
+        kerchunk_audio_tick_rx_out_t out;
+        kerchunk_audio_tick_rx(&s, &rx, dec, sp, fs, 1, 1,
+                               KERCHUNK_AUDIO_RING_MASK, rate, &out);
+        test_assert(out.relay_write == 1, "not relayed while COS on");
+        s.relay_cos = 0;           /* squelch closed, end_silence pending */
+        kerchunk_audio_tick_rx(&s, &rx, dec, sp, fs, 1 /* still active */, 1,
+                               KERCHUNK_AUDIO_RING_MASK, rate, &out);
+        test_assert(out.relay_write == 0, "squelch tail relayed");
+        s.relay_cos = 1;           /* COS back within end_silence */
+        kerchunk_audio_tick_rx(&s, &rx, dec, sp, fs, 1, 1,
+                               KERCHUNK_AUDIO_RING_MASK, rate, &out);
+        test_assert(out.relay_write == 1, "relay did not resume with COS");
+        plcode_dtmf_dec_destroy(dec);
+        free(sp);
+    }
+    test_end();
+
     /* 10. NULL-safe */
     test_begin("tick_rx: NULL inputs are safe no-ops");
     {

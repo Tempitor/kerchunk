@@ -42,10 +42,17 @@ typedef struct kerchunk_audio_state_s {
     int tx_delay_ms;         /* silence after PTT assert, before audio */
     int tx_tail_ms;          /* silence after last audio, before PTT release */
     int relay_drain_ms;      /* drain window after COR drops in relay mode */
+    int relay_mute_rekey;    /* 1 = relay only while mod_repeater is RECEIVING */
+    int relay_mute_nocor;    /* 1 = relay only while raw COS is on */
+
+    /* ── Relay mute inputs (written by main thread) ── */
+    volatile int relay_gate; /* 1 while mod_repeater state is RECEIVING */
+    volatile int relay_cos;  /* raw COS bit this tick (1 if COS not trusted) */
 
     /* ── Software-relay state (audio thread) ── */
     int relay_drain;         /* remaining drain samples (>0 while draining) */
     int relay_was_active;    /* prev-tick relay_active for edge detect */
+    int relay_was_relaying;  /* prev-tick gated relay for drain edge */
 
     /* ── Queue TX state (audio thread, read by status API) ── */
     int queue_ptt;           /* 1 while the queue holds a PTT ref */
