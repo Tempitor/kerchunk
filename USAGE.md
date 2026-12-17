@@ -764,6 +764,7 @@ All GPIO pins are 3.3V logic. Use a relay board or transistor driver for loads t
 | `ptt_max_duration` | `30` | Maximum PTT transmission duration in seconds |
 | `ptt_priority` | `2` | Queue priority for PTT audio |
 | `ptt_key` | (none) | Secret (16-128 chars) for the phone PTT app socket `/ptt/api/audio`; empty = off. See "Phone PTT app" below |
+| `app_opus_bitrate` | 24000 | Opus bitrate (6000-128000 bit/s) for phone app sockets that ask for Opus |
 | `registration_enabled` | `off` | Enable public user self-registration |
 
 #### `[webhook]` -- Webhook Notifications
@@ -1082,6 +1083,16 @@ long random string (for example `openssl rand -hex 24`) and `ptt_enabled = on`.
 - After login the socket also carries the dashboard's live event feed as
   text messages (`cor_assert`, `rx_state_change`, `announcement`, the
   `status` snapshot, and a `caller` snapshot with the current caller's name).
+- Opus: adding `"codec":"opus"` to the auth command switches that socket's
+  audio to Opus at `[web] app_opus_bitrate` (default 24 kbit/s, about 30x
+  less data than PCM). Down: `[0x03][dir][seq lo][seq hi][opus packet]`;
+  up: `[0x04][opus packet]`, one frame each. The auth reply says
+  `"codec":"opus"` or `"pcm"`; PCM stays the default.
+- Replay: `{"cmd":"recent","n":10}` returns the newest recorded overs from
+  people (yesterday and today's CDR, not TX or system rows), newest first.
+  The auth reply's `token` plus the key fetch one:
+  `GET /ptt/api/recording?path=<recording>&t=<token>` with the Bearer key.
+  The token works only while that logged-in socket stays open.
 
 #### Admin Dashboard
 

@@ -308,6 +308,7 @@ cwid_freq = 800                  ; CW tone frequency (Hz)
 ; ptt_key =                      ; Secret for the phone PTT app (/ptt/api/audio),
 ;                                ; 16-128 chars, e.g. `openssl rand -hex 24`. Opens
 ;                                ; only that socket; users still log in with PIN.
+; app_opus_bitrate = 24000       ; Opus bitrate for phone app sockets asking for Opus
 ; registration_enabled = off     ; Enable public user self-registration
 ; coverage_png_path = /var/lib/kerchunk/coverage.png  ; where the admin
 ;                                ; coverage planner publishes the map
