@@ -309,6 +309,8 @@ cwid_freq = 800                  ; CW tone frequency (Hz)
 ;                                ; 16-128 chars, e.g. `openssl rand -hex 24`. Opens
 ;                                ; only that socket; users still log in with PIN.
 ; app_opus_bitrate = 24000       ; Opus bitrate for phone app sockets asking for Opus
+; app_dir =                      ; Folder of kerchunk-ptt-<x.y.z>.apk builds; the
+;                                ; newest is offered to the phone app as an update
 ; registration_enabled = off     ; Enable public user self-registration
 ; coverage_png_path = /var/lib/kerchunk/coverage.png  ; where the admin
 ;                                ; coverage planner publishes the map
