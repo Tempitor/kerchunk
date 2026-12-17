@@ -498,6 +498,8 @@ Order matters for dependencies:
 | `rekey_debounce` | `0` | Rekey filter during tail/hang, in ms (0 to disable, max 5000). COR must be held this long to re-enter RECEIVING |
 | `relay_mute_rekey` | `off` | Software relay: only retransmit while mod_repeater is RECEIVING, so a COR in tail/hang is muted until `rekey_debounce` accepts it |
 | `relay_mute_nocor` | `off` | Software relay: only retransmit while the raw COS bit is on (mutes the squelch tail during end_silence) |
+| `min_call` | `0` | Shortest key-up (COR assert to COR drop) that counts as a call, e.g. `1500ms` (0 = off, max 10s). Shorter key-ups are still relayed, but get no RX recording, CDR row, stats RX count (kerchunk counter instead) or `on_call` initial CW ID. Applies to modules with `use_repeater_debounce = on` |
+| `queue_preempt` | `debounced` | When a key-up may cut off queued audio (CW ID, TTS): `debounced` waits until mod_repeater accepts it (RECEIVING), so a COS blip can't chop a CW ID and force a re-send; `immediate` cuts on the first COS tick (old behaviour) |
 | `tx_delay` | `100` | Silence after PTT assert before audio, in ms |
 | `tx_tail` | `200ms` | Silence after audio before PTT release |
 | `software_relay` | `off` | Relay RX audio to TX in software |
@@ -505,6 +507,8 @@ Order matters for dependencies:
 | `require_identification` | `off` | Closed repeater: deny access unless identified |
 | `cwid_mode` | `always` | `always` = fixed-interval ID, `on_call` = ID only during/after activity (FCC-aligned) |
 | `cwid_interval` | `10m` | CW ID interval (accepts `15m`, `5m`, raw ms). Capped at 15m per FCC 95.1751 |
+| `cwid_tail` | (interval) | `on_call`: delay before the final ID after the last activity |
+| `cwid_initial` | `always` | `on_call`: `always` IDs on every first key-up after idle; `if_due` only does so when the last ID is at least `cwid_interval` old (otherwise the interval keeps counting from the last ID) |
 | `cwid_wpm` | `20` | Morse code speed in words per minute |
 | `cwid_freq` | `800` | CW tone frequency in Hz |
 | `voice_id` | `on` | Announce frequency/PL via TTS after CW ID |
@@ -518,6 +522,7 @@ Modules that act on COR cycles (`courtesy`, `stats`, `cdr`, `recording`, `parrot
 | --- | --- | --- |
 | `end_silence_ms` | `300` | Voice-mode unkey latency: all inputs quiet this long before TX_END fires |
 | `end_silence_dtmf_ms` | `1000` | DTMF-mode silence window (longer to absorb inter-tone gaps on tight-squelch radios) |
+| `end_silence_rx_ms` | `0` | Minimum silence once mod_repeater has accepted the key-up (RECEIVING), e.g. `400ms`. Weak, fading stations stay in the same over across short dropouts instead of falling into the tail and `rekey_debounce`. Key-ups not yet accepted (COS blips, multi-tone hunt pulses) still end after `end_silence_ms`. 0 = off |
 | `dtmf_grace_ms` | `3000` | How long after the last DTMF tone we stay in DTMF-patient mode |
 | `trust_cos_bit` | `on` | Set off for radios whose COS bit lies; falls back to dtmf_active only |
 
@@ -758,6 +763,8 @@ All GPIO pins are 3.3V logic. Use a relay board or transistor driver for loads t
 | `ptt_enabled` | `off` | Enable WebSocket push-to-talk |
 | `ptt_max_duration` | `30` | Maximum PTT transmission duration in seconds |
 | `ptt_priority` | `2` | Queue priority for PTT audio |
+| `ptt_key` | (none) | Secret (16-128 chars) for the phone PTT app socket `/ptt/api/audio`; empty = off. See "Phone PTT app" below |
+| `app_opus_bitrate` | 24000 | Opus bitrate (6000-128000 bit/s) for phone app sockets that ask for Opus |
 | `registration_enabled` | `off` | Enable public user self-registration |
 
 #### `[webhook]` -- Webhook Notifications
@@ -1060,6 +1067,32 @@ The PTT page (`/ptt.html`) provides browser-based push-to-talk:
 - Mic audio is captured via AudioWorklet, sent as PCM16 over WebSocket
 - RX audio plays back through the browser when not transmitting
 - Maximum transmit duration is configurable (`ptt_max_duration`, default 30s)
+
+#### Phone PTT app
+
+`/ptt/api/audio` is the same WebSocket as the admin PTT page, for a phone
+app that should not hold the dashboard password. Set `[web] ptt_key` to a
+long random string (for example `openssl rand -hex 24`) and `ptt_enabled = on`.
+
+- The app connects with `Authorization: Bearer <ptt_key>`. Wrong keys count
+  toward the same per-address lockout as dashboard logins, and `admin_acl`
+  applies. `public_only = on` turns it off.
+- The key opens this socket and nothing else. The user still sends
+  `{"cmd":"auth","user":...,"pin":...}` (username + DTMF login PIN) before
+  `ptt_on` is accepted.
+- After login the socket also carries the dashboard's live event feed as
+  text messages (`cor_assert`, `rx_state_change`, `announcement`, the
+  `status` snapshot, and a `caller` snapshot with the current caller's name).
+- Opus: adding `"codec":"opus"` to the auth command switches that socket's
+  audio to Opus at `[web] app_opus_bitrate` (default 24 kbit/s, about 30x
+  less data than PCM). Down: `[0x03][dir][seq lo][seq hi][opus packet]`;
+  up: `[0x04][opus packet]`, one frame each. The auth reply says
+  `"codec":"opus"` or `"pcm"`; PCM stays the default.
+- Replay: `{"cmd":"recent","n":10}` returns the newest recorded overs from
+  people (yesterday and today's CDR, not TX or system rows), newest first.
+  The auth reply's `token` plus the key fetch one:
+  `GET /ptt/api/recording?path=<recording>&t=<token>` with the Bearer key.
+  The token works only while that logged-in socket stays open.
 
 #### Admin Dashboard
 

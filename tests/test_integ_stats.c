@@ -217,6 +217,37 @@ void test_integ_stats(void)
     }
     test_end();
 
+    /* 11. [repeater] min_call: a short key-up that reached RECEIVING
+     * is tallied as a kerchunk, not RX traffic. */
+    test_begin("stats: key-up shorter than min_call is a kerchunk");
+    {
+        kerchunk_config_set(cfg, "repeater", "min_call", "1500");
+        read_rpt_debounce_cfg(cfg);
+        kerchevt_t rcv = {
+            .type = KERCHEVT_RX_STATE_CHANGE,
+            .state = { .old_state = 0, .new_state = 1 },
+        };
+        uint32_t rx0 = c->rx_count;
+        uint32_t k0  = c->kerchunk_count;
+        kerchevt_t a = { .type = KERCHEVT_COR_ASSERT, .timestamp_us = 40000000 };
+        kerchevt_t d = { .type = KERCHEVT_COR_DROP,   .timestamp_us = 40900000 };
+        kerchevt_fire(&a);
+        kerchevt_fire(&rcv);
+        kerchevt_fire(&d);
+        test_assert(c->rx_count == rx0, "short key-up counted as RX");
+        test_assert(c->kerchunk_count == k0 + 1, "short key-up not a kerchunk");
+
+        kerchevt_t a2 = { .type = KERCHEVT_COR_ASSERT, .timestamp_us = 50000000 };
+        kerchevt_t d2 = { .type = KERCHEVT_COR_DROP,   .timestamp_us = 52000000 };
+        kerchevt_fire(&a2);
+        kerchevt_fire(&rcv);
+        kerchevt_fire(&d2);
+        test_assert(c->rx_count == rx0 + 1, "long key-up not counted");
+        kerchunk_config_set(cfg, "repeater", "min_call", "0");
+        read_rpt_debounce_cfg(cfg);
+    }
+    test_end();
+
     mod_stats.unload();
     kerchevt_shutdown();
     kerchunk_user_shutdown();

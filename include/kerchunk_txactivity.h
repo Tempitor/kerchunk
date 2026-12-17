@@ -13,6 +13,13 @@
  * inter-tone gaps on tight-squelch radios (Retevis) don't cause
  * premature TX_END.
  *
+ * Accepted-over window: once the caller reports that the transmission
+ * was accepted (mod_repeater is RECEIVING), the silence requirement is
+ * at least end_silence_rx_ticks. A weak, fading station then stays in
+ * the same over across short dropouts, while key-ups that were never
+ * accepted (COS blips, multi-tone hunt pulses) still end after the
+ * short end_silence_ticks. 0 = off.
+ *
  * Designed as a pure function over a state struct so it's unit-testable
  * without any of kerchunkd's runtime (no atomics, no event bus, no
  * config — caller provides per-tick inputs and dispatches the returned
@@ -36,6 +43,11 @@ typedef struct {
     int end_silence_dtmf_ticks;  /* extended silence within dtmf_grace */
     int dtmf_grace_ticks;        /* how long after last DTMF we stay patient */
     int trust_cos_bit;           /* 1 = consider cos_bit; 0 = ignore */
+    int end_silence_rx_ticks;    /* minimum silence once accepted (0 = off) */
+
+    /* Caller input, may change any tick */
+    int accepted;                /* 1 while the repeater has accepted this
+                                  * transmission (RECEIVING) */
 
     /* Mutable state */
     int published;               /* edge state we last reported (0/1) */
@@ -62,6 +74,11 @@ void kerchunk_txactivity_init(kerchunk_txactivity_t *s,
                               int end_silence_dtmf_ticks,
                               int dtmf_grace_ticks,
                               int trust_cos_bit);
+
+/* Set the accepted-over silence window (ticks, 0 = off). Call after
+ * init(); init() leaves it off. */
+void kerchunk_txactivity_set_rx_silence(kerchunk_txactivity_t *s,
+                                        int end_silence_rx_ticks);
 
 /* Per-tick update. Returns the edge event the caller should fire.
  *   cos_raw       — kerchunk_hid_read_cor() result: 0, 1, or -1 (no data).

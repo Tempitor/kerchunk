@@ -18,6 +18,7 @@
 #include "kerchunk_user.h"
 #include "kerchunk_queue.h"
 #include "mongoose.h"
+#include "web_session.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,7 @@
 #include <errno.h>
 #include <time.h>
 #include <ctype.h>
+#include <opus/opus.h>
 
 #define LOG_MOD "web"
 
@@ -65,7 +67,7 @@ static void build_cors_headers(void)
 
 static int is_sensitive(const char *key) {
     static const char *sens[] = {"api_key","auth_password",
-                                  "totp_secret","tls_key","google_maps_api_key",
+                                  "totp_secret","tls_key","google_maps_api_key","ptt_key",
                                   NULL};
     for (int i = 0; sens[i]; i++)
         if (strcmp(key, sens[i]) == 0) return 1;
@@ -80,11 +82,24 @@ static int  g_port         = 8080;
 static char g_bind[64]     = "127.0.0.1";
 static char g_auth_user[64]   = "admin";
 static char g_auth_password[128] = "";
+/* [web] ptt_key — secret for the phone PTT app's socket (/ptt/api/audio).
+ * Empty = that socket is off. It opens the audio socket and nothing else. */
+static char g_ptt_key[WEB_PTT_KEY_MAX_LEN + 1] = "";
+static int  g_app_opus_bitrate = 24000;   /* [web] app_opus_bitrate */
+static OpusEncoder *g_app_enc;            /* shared: one encode per frame for all Opus sockets */
+static atomic_int   g_opus_ws_count;
 static int  g_public_only    = 0;
 static char g_static_dir[256] = "";
 static char g_tls_cert[256] = "";
 static char g_tls_key[256]  = "";
 static int  g_tls_active    = 0;
+
+/* Cookie login sessions: [web] session_ttl in seconds, 0 = Basic Auth only.
+ * See "Cookie login sessions" below. */
+static int                 g_session_ttl_s = 0;
+static web_session_store_t g_sessions;          /* web thread only */
+static web_throttle_t      g_login_throttle;    /* web thread only */
+static atomic_int          g_sessions_reset;    /* configure() -> web thread */
 
 /* Registration config */
 static int g_registration_enabled = 0;
@@ -154,13 +169,18 @@ static atomic_uint     g_ws_ring_r;   /* read index (web thread only) */
 typedef struct {
     uint32_t magic;
     int  authenticated;
-    int  admin;          /* 1 if connected via /admin/api/audio */
+    int  admin;          /* 1 if connected via /admin/api/audio or /ptt/api/audio */
+    int  app;            /* 1 if connected via /ptt/api/audio (PTT key) */
     int  user_id;
     char user_name[32];
     int  ptt_held;
     size_t audio_len;    /* total samples queued (for duration tracking) */
     int    auth_failures;
     time_t last_auth_failure;
+    /* Phone app extras */
+    int    opus;          /* 1: audio both ways is Opus (0x03 down, 0x04 up) */
+    OpusDecoder *dec;     /* uplink decoder when opus */
+    char   token[33];     /* hex; lets this socket's user fetch recordings */
 } ws_conn_state_t;
 
 /* Only one user can transmit via WebSocket PTT at a time.
@@ -168,7 +188,10 @@ typedef struct {
  * (single-threaded), so no mutex is needed. The one exception is
  * web_unload() which runs on the main thread — see comment there.
  * At shutdown no new events arrive so the race window is benign. */
-static ws_conn_state_t *g_ptt_holder;  /* NULL = channel free */
+static ws_conn_state_t *g_ptt_holder;
+
+static int  app_opus_ready(void);
+static void ws_handle_recent(struct mg_connection *c, struct mg_ws_message *wm);  /* NULL = channel free */
 
 /* Store/retrieve state pointer in c->data.
  * data[0] = 'W' tag for WebSocket connections (vs 'E' for SSE).
@@ -227,9 +250,23 @@ static void ws_flush_ring(void)
         g_ws_seq++;
         memcpy(msg + 4, s->samples, frame_bytes);
 
+        /* Phone app sockets that asked for Opus get the same frame,
+         * encoded once: [0x03][dir][seq lo][seq hi][opus packet]. */
+        uint8_t omsg[4 + 1500];
+        int olen = -1;
+        if (g_app_enc && atomic_load(&g_opus_ws_count) > 0) {
+            olen = opus_encode(g_app_enc, s->samples, fs, omsg + 4, 1500);
+            omsg[0] = 0x03; omsg[1] = msg[1]; omsg[2] = msg[2]; omsg[3] = msg[3];
+        }
+
         for (struct mg_connection *c = g_mgr.conns; c != NULL; c = c->next) {
-            if (ws_get_state(c))
+            ws_conn_state_t *cs = ws_get_state(c);
+            if (!cs) continue;
+            if (cs->opus) {
+                if (olen > 0) mg_ws_send(c, omsg, 4 + (size_t)olen, WEBSOCKET_OP_BINARY);
+            } else {
                 mg_ws_send(c, msg, msg_size, WEBSOCKET_OP_BINARY);
+            }
         }
 
         r = (r + 1) & WS_RING_MASK;
@@ -298,6 +335,9 @@ static void ws_send_json(struct mg_connection *c, const char *fmt, ...)
         mg_ws_send(c, buf, (size_t)n, WEBSOCKET_OP_TEXT);
 }
 
+static void ws_emit_snapshot_burst(struct mg_connection *c);
+static atomic_int g_app_ws_count;   /* /ptt/api/audio sockets (event feed) */
+
 static void ws_handle_auth(struct mg_connection *c, ws_conn_state_t *st,
                            struct mg_ws_message *wm)
 {
@@ -355,6 +395,26 @@ static void ws_handle_auth(struct mg_connection *c, ws_conn_state_t *st,
     st->user_id = found->id;
     snprintf(st->user_name, sizeof(st->user_name), "%s", found->name);
 
+    /* Phone app: optional Opus audio and a token for fetching recordings. */
+    if (st->app) {
+        char *codec = mg_json_get_str(wm->data, "$.codec");
+        if (codec && strcmp(codec, "opus") == 0 && !st->opus && app_opus_ready()) {
+            int err = 0;
+            st->dec = opus_decoder_create(g_core->sample_rate, 1, &err);
+            if (st->dec && err == OPUS_OK) {
+                st->opus = 1;
+                atomic_fetch_add(&g_opus_ws_count, 1);
+            } else if (st->dec) {
+                opus_decoder_destroy(st->dec); st->dec = NULL;
+            }
+        }
+        free(codec);
+        uint8_t rnd[16];
+        if (!st->token[0] && mg_random(rnd, sizeof(rnd)))
+            for (int i = 0; i < 16; i++)
+                snprintf(st->token + i * 2, 3, "%02x", rnd[i]);
+    }
+
     /* Do NOT fire KERCHEVT_CALLER_IDENTIFIED here — that event is for
      * radio caller identification (COR cycle).  Web auth is tracked
      * separately for CDR via the announcement event on PTT off. */
@@ -363,9 +423,18 @@ static void ws_handle_auth(struct mg_connection *c, ws_conn_state_t *st,
                 "WS auth: user=%s id=%d", st->user_name, st->user_id);
 
     ws_send_json(c, "{\"ok\":true,\"user\":\"%s\",\"ptt_enabled\":%s,"
-                 "\"sample_rate\":%d,\"frame_samples\":%d}",
+                 "\"sample_rate\":%d,\"frame_samples\":%d,"
+                 "\"max_duration\":%d,\"codec\":\"%s\",\"opus_bitrate\":%d,"
+                 "\"token\":\"%s\"}",
                  st->user_name, g_ptt_enabled ? "true" : "false",
-                 g_core->sample_rate, g_core->frame_samples);
+                 g_core->sample_rate, g_core->frame_samples,
+                 g_ptt_max_duration_s, st->opus ? "opus" : "pcm",
+                 st->opus ? g_app_opus_bitrate : 0, st->token);
+
+    /* The phone app gets the live event feed once the user is known:
+     * start with the cached snapshots (status, current caller, ...). */
+    if (st->app)
+        ws_emit_snapshot_burst(c);
 
     free(user); free(pin);
 }
@@ -451,6 +520,16 @@ static void ws_handle_audio_frame(ws_conn_state_t *st,
 {
     if (!st->ptt_held) return;
     int fs = g_core->frame_samples;
+    if (st->opus && len > 1 && data[0] == 0x04) {
+        size_t max_samples = (size_t)g_ptt_max_duration_s * (size_t)g_core->sample_rate;
+        if (st->audio_len >= max_samples) return;
+        int16_t pcm[KERCHUNK_MAX_FRAME_SAMPLES];
+        int n = opus_decode(st->dec, data + 1, (opus_int32)(len - 1), pcm, fs, 0);
+        if (n != fs) return;
+        kerchunk_queue_add_buffer_src(pcm, fs, g_ptt_priority, 0, "web_ptt");
+        st->audio_len += fs;
+        return;
+    }
     size_t expected_len = 1 + (size_t)fs * 2;  /* 1 tag + frame_samples * 2 bytes */
     if (len != expected_len || data[0] != 0x02) return;
 
@@ -655,28 +734,10 @@ static int check_admin_acl(struct mg_connection *c)
     return 0;
 }
 
-/* HTTP Basic Auth check for admin routes.
- * Uses Mongoose's mg_http_creds() to extract user/pass from Authorization header.
- * Returns 1 if authenticated, 0 if not. */
-static int check_basic_auth(struct mg_http_message *hm)
+/* Compare a username/password pair against [web] auth_user/auth_password
+ * in constant time. Returns 1 on match. */
+static int creds_match(const char *user, const char *pass)
 {
-    if (g_auth_password[0] == '\0') {
-        /* No password configured — only allow when binding to localhost */
-        if (strcmp(g_bind, "127.0.0.1") == 0 ||
-            strcmp(g_bind, "localhost") == 0 ||
-            strcmp(g_bind, "::1") == 0)
-            return 1;  /* localhost only */
-        g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
-                    "auth rejected: no password configured on non-localhost bind (%s)", g_bind);
-        return 0;  /* no password + public bind = deny */
-    }
-
-    char user[64] = "", pass[128] = "";
-    mg_http_creds(hm, user, sizeof(user), pass, sizeof(pass));
-
-    if (user[0] == '\0' && pass[0] == '\0')
-        return 0;  /* no credentials provided */
-
     size_t ulen = strlen(user);
     size_t alen = strlen(g_auth_user);
     size_t plen = strlen(pass);
@@ -691,6 +752,37 @@ static int check_basic_auth(struct mg_http_message *hm)
     int pass_ok = (plen == elen) & ct_compare(pass, g_auth_password, pcmp ? pcmp : 1);
 
     return user_ok && pass_ok;
+}
+
+static int bind_is_localhost(void)
+{
+    return strcmp(g_bind, "127.0.0.1") == 0 ||
+           strcmp(g_bind, "localhost") == 0 ||
+           strcmp(g_bind, "::1") == 0;
+}
+
+/* HTTP Basic Auth check for admin routes.
+ * Uses Mongoose's mg_http_creds() to extract user/pass from Authorization header.
+ * Returns 1 if the credentials match, 0 if they are wrong, and -1 if the
+ * request carries no credentials at all. */
+static int check_basic_auth(struct mg_http_message *hm)
+{
+    if (g_auth_password[0] == '\0') {
+        /* No password configured — only allow when binding to localhost */
+        if (bind_is_localhost())
+            return 1;  /* localhost only */
+        g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
+                    "auth rejected: no password configured on non-localhost bind (%s)", g_bind);
+        return -1;  /* no password + public bind = deny */
+    }
+
+    char user[64] = "", pass[128] = "";
+    mg_http_creds(hm, user, sizeof(user), pass, sizeof(pass));
+
+    if (user[0] == '\0' && pass[0] == '\0')
+        return -1;  /* no credentials provided */
+
+    return creds_match(user, pass);
 }
 
 /* Send 401 with WWW-Authenticate header for Basic Auth */
@@ -710,6 +802,250 @@ static void send_basic_auth_required(struct mg_connection *c, int is_api)
     }
 }
 
+/* ── Cookie login sessions ([web] session_ttl) ──
+ *
+ * With session_ttl unset or 0 the admin pages use HTTP Basic Auth only,
+ * exactly as before. With session_ttl set (e.g. "7d"), unauthenticated
+ * page loads redirect to /admin/login; a correct username and password
+ * there sets an HttpOnly, SameSite=Strict session cookie that lasts
+ * session_ttl. Basic Auth keeps working for scripts either way.
+ *
+ * Sessions live in memory, so a restart signs everyone out, as does a
+ * change to auth_user, auth_password or session_ttl. The store and the
+ * failed-login throttle are touched only on the web thread; configure()
+ * asks for a reset through g_sessions_reset. */
+
+static void client_key(struct mg_connection *c, char *out, size_t n)
+{
+    const uint8_t *ip = c->rem.addr.ip;
+    if (c->rem.is_ip6)
+        snprintf(out, n, "%x:%x:%x:%x:%x:%x:%x:%x",
+                 (ip[0]<<8)|ip[1], (ip[2]<<8)|ip[3],
+                 (ip[4]<<8)|ip[5], (ip[6]<<8)|ip[7],
+                 (ip[8]<<8)|ip[9], (ip[10]<<8)|ip[11],
+                 (ip[12]<<8)|ip[13], (ip[14]<<8)|ip[15]);
+    else
+        snprintf(out, n, "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
+}
+
+static void sessions_apply_reset(void)
+{
+    if (atomic_exchange(&g_sessions_reset, 0))
+        web_session_revoke_all(&g_sessions);
+}
+
+/* Copy the session token from the Cookie header. Returns 1 if present. */
+static int session_cookie(struct mg_http_message *hm, char *tok)
+{
+    struct mg_str *h = mg_http_get_header(hm, "Cookie");
+    if (!h) return 0;
+    return web_session_cookie_token(h->buf, h->len, tok);
+}
+
+/* Keep only a same-site admin path for the post-login redirect. Anything
+ * else (absolute URLs, "//host", odd characters, query strings) falls
+ * back to /admin/. */
+static void sanitize_next(const char *in, size_t len, char *out, size_t n)
+{
+    snprintf(out, n, "/admin/");
+    if (!in || len < 6 || len >= n || memcmp(in, "/admin", 6) != 0) return;
+    if (len > 6 && in[6] != '/') return;            /* e.g. /adminx */
+    if (memmem(in, len, "//", 2) || memmem(in, len, "..", 2)) return;
+    for (size_t i = 0; i < len; i++) {
+        char ch = in[i];
+        if (!(isalnum((unsigned char)ch) || ch == '/' || ch == '_' ||
+              ch == '-' || ch == '.'))
+            return;
+    }
+    if (len >= 12 && memcmp(in, "/admin/login", 12) == 0) return;
+    if (len >= 13 && memcmp(in, "/admin/logout", 13) == 0) return;
+    memcpy(out, in, len);
+    out[len] = '\0';
+}
+
+enum { ADMIN_AUTH_OK, ADMIN_AUTH_NONE, ADMIN_AUTH_BAD, ADMIN_AUTH_LOCKED };
+
+/* Decide whether an /admin request may proceed: a live session cookie or
+ * correct Basic Auth credentials. Wrong Basic Auth passwords count
+ * toward the per-address lockout. *via_cookie is set when the session
+ * cookie granted access; *retry_after is set for ADMIN_AUTH_LOCKED. */
+static int admin_authorize(struct mg_connection *c, struct mg_http_message *hm,
+                           int *via_cookie, int *retry_after)
+{
+    time_t now = time(NULL);
+    char tok[WEB_SESSION_TOKEN_LEN + 1];
+
+    *via_cookie = 0;
+    *retry_after = 0;
+    sessions_apply_reset();
+
+    if (g_session_ttl_s > 0 && session_cookie(hm, tok) &&
+        web_session_valid(&g_sessions, tok, now)) {
+        *via_cookie = 1;
+        return ADMIN_AUTH_OK;
+    }
+
+    int r = check_basic_auth(hm);
+    if (r < 0) return ADMIN_AUTH_NONE;
+
+    /* Credentials were sent: a locked-out address is refused even if
+     * they are right, so guessing gains nothing during the lockout. */
+    char key[48];
+    client_key(c, key, sizeof(key));
+    int wait = web_throttle_check(&g_login_throttle, key, now);
+    if (wait > 0) {
+        *retry_after = wait;
+        return ADMIN_AUTH_LOCKED;
+    }
+    if (r == 1) {
+        if (g_auth_password[0]) web_throttle_success(&g_login_throttle, key);
+        return ADMIN_AUTH_OK;
+    }
+
+    int lock = web_throttle_fail(&g_login_throttle, key, now);
+    if (lock > 0) {
+        g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
+                    "admin login: too many wrong passwords from %s, locked for %ds",
+                    key, lock);
+        *retry_after = lock;
+        return ADMIN_AUTH_LOCKED;
+    }
+    return ADMIN_AUTH_BAD;
+}
+
+static void send_auth_locked(struct mg_connection *c, int is_api, int retry_after)
+{
+    char hdrs[160];
+    snprintf(hdrs, sizeof(hdrs), "Retry-After: %d\r\nContent-Type: %s\r\n",
+             retry_after, is_api ? "application/json" : "text/plain");
+    if (is_api)
+        mg_http_reply(c, 429, hdrs,
+                      "{\"error\":\"Too many failed logins\",\"retry_after\":%d}",
+                      retry_after);
+    else
+        mg_http_reply(c, 429, hdrs,
+                      "Too many failed logins. Try again in %d seconds.\n",
+                      retry_after);
+}
+
+static void redirect_to(struct mg_connection *c, const char *location,
+                        const char *set_cookie)
+{
+    char hdrs[512];
+    snprintf(hdrs, sizeof(hdrs),
+             "Location: %s\r\n"
+             "Cache-Control: no-store\r\n"
+             "%s%s%s"
+             "Content-Type: text/plain\r\n",
+             location,
+             set_cookie ? "Set-Cookie: " : "",
+             set_cookie ? set_cookie : "",
+             set_cookie ? "\r\n" : "");
+    mg_http_reply(c, 303, hdrs, "See %s\n", location);
+}
+
+/* GET /admin/login — the login form (static_dir/admin/login.html). */
+static void handle_admin_login_page(struct mg_connection *c,
+                                    struct mg_http_message *hm)
+{
+    char tok[WEB_SESSION_TOKEN_LEN + 1];
+    sessions_apply_reset();
+    if (session_cookie(hm, tok) &&
+        web_session_valid(&g_sessions, tok, time(NULL))) {
+        redirect_to(c, "/admin/", NULL);   /* already signed in */
+        return;
+    }
+    if (!g_static_dir[0]) {
+        mg_http_reply(c, 404, "", "Not found\n");
+        return;
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/admin/login.html", g_static_dir);
+    struct mg_http_serve_opts opts = {
+        .extra_headers = "Cache-Control: no-store\r\n",
+    };
+    mg_http_serve_file(c, hm, path, &opts);
+}
+
+/* POST /admin/login — check the form's user/password, set the cookie. */
+static void handle_admin_login_post(struct mg_connection *c,
+                                    struct mg_http_message *hm)
+{
+    time_t now = time(NULL);
+    char key[48], next[128], loc[256];
+    client_key(c, key, sizeof(key));
+
+    char next_raw[128];
+    int nlen = mg_http_get_var(&hm->body, "next", next_raw, sizeof(next_raw));
+    sanitize_next(next_raw, nlen > 0 ? (size_t)nlen : 0, next, sizeof(next));
+
+    sessions_apply_reset();
+
+    int wait = web_throttle_check(&g_login_throttle, key, now);
+    if (wait > 0) {
+        snprintf(loc, sizeof(loc), "/admin/login?locked=%d&next=%s", wait, next);
+        redirect_to(c, loc, NULL);
+        return;
+    }
+
+    char user[64], pass[128];
+    if (mg_http_get_var(&hm->body, "user", user, sizeof(user)) < 0) user[0] = '\0';
+    if (mg_http_get_var(&hm->body, "password", pass, sizeof(pass)) < 0) pass[0] = '\0';
+
+    int ok = g_auth_password[0] != '\0' && creds_match(user, pass);
+    memset(pass, 0, sizeof(pass));
+
+    if (!ok) {
+        int lock = web_throttle_fail(&g_login_throttle, key, now);
+        g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
+                    "admin login failed from %s%s", key,
+                    lock > 0 ? " (locked out)" : "");
+        if (lock > 0)
+            snprintf(loc, sizeof(loc), "/admin/login?locked=%d&next=%s", lock, next);
+        else
+            snprintf(loc, sizeof(loc), "/admin/login?error=1&next=%s", next);
+        redirect_to(c, loc, NULL);
+        return;
+    }
+
+    uint8_t rnd[WEB_SESSION_RAND_BYTES];
+    char tok[WEB_SESSION_TOKEN_LEN + 1];
+    if (!mg_random(rnd, sizeof(rnd)) ||
+        web_session_create(&g_sessions, now, g_session_ttl_s, rnd, tok) != 0) {
+        g_core->log(KERCHUNK_LOG_ERROR, LOG_MOD,
+                    "admin login: could not create a session (no randomness)");
+        mg_http_reply(c, 500, "Content-Type: text/plain\r\n",
+                      "Could not create a session\n");
+        return;
+    }
+    memset(rnd, 0, sizeof(rnd));
+    web_throttle_success(&g_login_throttle, key);
+
+    char cookie[256];
+    snprintf(cookie, sizeof(cookie),
+             WEB_SESSION_COOKIE "=%s; Path=/admin; Max-Age=%d; HttpOnly; "
+             "SameSite=Strict%s",
+             tok, g_session_ttl_s, g_tls_active ? "; Secure" : "");
+    g_core->log(KERCHUNK_LOG_INFO, LOG_MOD,
+                "admin login from %s (session lasts %ds, %d active)",
+                key, g_session_ttl_s, web_session_count(&g_sessions, now));
+    redirect_to(c, next, cookie);
+}
+
+/* GET or POST /admin/logout — end this browser's session. */
+static void handle_admin_logout(struct mg_connection *c,
+                                struct mg_http_message *hm)
+{
+    char tok[WEB_SESSION_TOKEN_LEN + 1];
+    sessions_apply_reset();
+    if (session_cookie(hm, tok))
+        web_session_revoke(&g_sessions, tok);
+    char cookie[160];
+    snprintf(cookie, sizeof(cookie),
+             WEB_SESSION_COOKIE "=; Path=/admin; Max-Age=0; HttpOnly; "
+             "SameSite=Strict%s", g_tls_active ? "; Secure" : "");
+    redirect_to(c, "/admin/login?logged_out=1", cookie);
+}
 
 /* ── API dispatch ── */
 
@@ -2212,6 +2548,172 @@ static void handle_admin_api_cdr(struct mg_connection *c,
     free(body);
 }
 
+/* ── Phone app: Opus, recent recordings ── */
+
+/* Shared Opus encoder for app sockets, created on first use. Opus needs
+ * 8/12/16/24/48 kHz and a 2.5-60 ms frame; otherwise apps stay on PCM. */
+static int app_opus_ready(void)
+{
+    int sr = g_core->sample_rate, fs = g_core->frame_samples;
+    if (sr != 8000 && sr != 12000 && sr != 16000 && sr != 24000 && sr != 48000)
+        return 0;
+    int tenths_ms = fs * 10000 / sr;   /* frame length in 0.1 ms */
+    if (fs * 10000 % sr != 0 || (tenths_ms != 25 && tenths_ms != 50 && tenths_ms != 100 &&
+        tenths_ms != 200 && tenths_ms != 400 && tenths_ms != 600))
+        return 0;
+    if (!g_app_enc) {
+        int err = 0;
+        g_app_enc = opus_encoder_create(sr, 1, OPUS_APPLICATION_VOIP, &err);
+        if (!g_app_enc || err != OPUS_OK) { g_app_enc = NULL; return 0; }
+    }
+    opus_encoder_ctl(g_app_enc, OPUS_SET_BITRATE(g_app_opus_bitrate));
+    opus_encoder_ctl(g_app_enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+    return 1;
+}
+
+#define RECENT_MAX 20
+
+typedef struct {
+    long ts;
+    char time[16];
+    int  user_id;
+    char name[64];
+    char method[16];
+    char dur[16];
+    char rec[256];
+} recent_row_t;
+
+/* Recorded overs from people (not TX/system rows), oldest first, from
+ * one day's CDR file into a ring of the newest `max`. */
+static void recent_scan_day(const char *date, recent_row_t *ring, int max, int *count)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s.csv", cdr_dir(), date);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    char line[2048];
+    int header = 1;
+    while (fgets(line, sizeof(line), fp)) {
+        if (header) { header = 0; continue; }
+        char *cols[12] = {0};
+        if (csv_split_row(line, cols, 12) < 11) continue;
+        if (!cols[10][0] || strcmp(cols[5], "TX") == 0 || strcmp(cols[4], "system") == 0)
+            continue;
+        size_t rl = strlen(cols[10]);
+        while (rl && (cols[10][rl - 1] == '\n' || cols[10][rl - 1] == '\r')) cols[10][--rl] = '\0';
+        if (rl < 4 || strcmp(cols[10] + rl - 4, ".wav") != 0) continue;
+        recent_row_t *r = &ring[*count % max];
+        r->ts = atol(cols[0]);
+        snprintf(r->time, sizeof(r->time), "%s", cols[2]);
+        r->user_id = atoi(cols[3]);
+        snprintf(r->name, sizeof(r->name), "%s", cols[4]);
+        snprintf(r->method, sizeof(r->method), "%s", cols[5]);
+        snprintf(r->dur, sizeof(r->dur), "%s", cols[6]);
+        snprintf(r->rec, sizeof(r->rec), "%s", cols[10]);
+        (*count)++;
+    }
+    fclose(fp);
+}
+
+/* {"cmd":"recent","n":10} → {"recent":[newest first...]} from yesterday + today. */
+static void ws_handle_recent(struct mg_connection *c, struct mg_ws_message *wm)
+{
+    double nd = 10;
+    mg_json_get_num(wm->data, "$.n", &nd);
+    int max = (int)nd;
+    if (max < 1) max = 1;
+    if (max > RECENT_MAX) max = RECENT_MAX;
+
+    static recent_row_t ring[RECENT_MAX];
+    int count = 0;
+    time_t now = time(NULL);
+    for (int back = 1; back >= 0; back--) {
+        time_t t = now - back * 86400;
+        struct tm tm;
+        localtime_r(&t, &tm);
+        char date[16];
+        strftime(date, sizeof(date), "%Y-%m-%d", &tm);
+        recent_scan_day(date, ring, max, &count);
+    }
+
+    char *buf = malloc(16384);
+    if (!buf) return;
+    size_t len = (size_t)snprintf(buf, 16384, "{\"recent\":[");
+    int have = count < max ? count : max;
+    for (int i = 0; i < have; i++) {
+        const recent_row_t *r = &ring[(count - 1 - i) % max];
+        char en[160], em[48], er[600], ed[48];
+        json_escape_str(r->name, en, sizeof(en));
+        json_escape_str(r->method, em, sizeof(em));
+        json_escape_str(r->rec, er, sizeof(er));
+        json_escape_str(r->dur, ed, sizeof(ed));
+        int n = snprintf(buf + len, 16384 - len,
+            "%s{\"ts\":%ld,\"user_id\":%d,\"user_name\":\"%s\",\"method\":\"%s\","
+            "\"duration_s\":\"%s\",\"recording\":\"%s\"}",
+            i ? "," : "", r->ts, r->user_id, en, em, ed, er);
+        if (n <= 0 || len + (size_t)n >= 16384 - 4) break;
+        len += (size_t)n;
+    }
+    len += (size_t)snprintf(buf + len, 16384 - len, "]}");
+    mg_ws_send(c, buf, len, WEBSOCKET_OP_TEXT);
+    free(buf);
+}
+
+/* A recording token belongs to a logged-in phone app socket that is
+ * still open. Constant-time compare per socket. */
+static int app_token_valid(const char *tok)
+{
+    if (strlen(tok) != 32) return 0;
+    for (struct mg_connection *t = g_mgr.conns; t; t = t->next) {
+        ws_conn_state_t *ws = ws_get_state(t);
+        if (!ws || !ws->app || !ws->authenticated || !ws->token[0]) continue;
+        unsigned diff = 0;
+        for (int i = 0; i < 32; i++) diff |= (unsigned)(ws->token[i] ^ tok[i]);
+        if (diff == 0) return 1;
+    }
+    return 0;
+}
+
+
+/* PTT key check for /ptt/api/... : ACL, public_only, lockout, Bearer key.
+ * Replies and returns 0 on failure. */
+static int ptt_app_key_ok(struct mg_connection *c, struct mg_http_message *hm)
+{
+    if (!g_ptt_key[0] || !check_admin_acl(c)) {
+        mg_http_reply(c, 404, "Content-Type: text/plain\r\n", "Not found\n");
+        return 0;
+    }
+    if (g_public_only) {
+        mg_http_reply(c, 403, API_HEADERS,
+                      "{\"error\":\"Admin access disabled (public_only mode)\"}");
+        return 0;
+    }
+    char key[48];
+    client_key(c, key, sizeof(key));
+    time_t now = time(NULL);
+    int wait = web_throttle_check(&g_login_throttle, key, now);
+    if (wait > 0) {
+        send_auth_locked(c, 1, wait);
+        return 0;
+    }
+    struct mg_str *ah = mg_http_get_header(hm, "Authorization");
+    if (!ah || !web_bearer_matches(ah->buf, ah->len, g_ptt_key)) {
+        int lock = (ah && ah->len) ?
+            web_throttle_fail(&g_login_throttle, key, now) : 0;
+        if (lock > 0) {
+            g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
+                        "ptt app: too many wrong keys from %s, locked for %ds",
+                        key, lock);
+            send_auth_locked(c, 1, lock);
+        } else {
+            mg_http_reply(c, 401, API_HEADERS, "{\"error\":\"Invalid PTT key\"}");
+        }
+        return 0;
+    }
+    web_throttle_success(&g_login_throttle, key);
+    return 1;
+}
+
 static void handle_admin_api_recording(struct mg_connection *c,
                                         struct mg_http_message *hm)
 {
@@ -2526,6 +3028,36 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
         }
 
         /* ════════════════════════════════════════════════════════
+         *  /ptt/api/audio -- phone PTT app socket ([web] ptt_key)
+         *
+         *  Authorization: Bearer <ptt_key>. Opens the same audio
+         *  socket as /admin/api/audio, but the user must still log in
+         *  with username + PIN before PTT, and the key grants nothing
+         *  else. Same admin_acl and wrong-key lockout as /admin.
+         * ════════════════════════════════════════════════════════ */
+        if (mg_match(hm->uri, mg_str("/ptt/api/audio"), NULL)) {
+            if (!ptt_app_key_ok(c, hm)) goto access_log_done;
+            c->data[1] = 'K';  /* Mark as PTT-app WebSocket */
+            mg_ws_upgrade(c, hm, NULL);
+            goto access_log_done;
+        }
+
+        /* GET /ptt/api/recording?path=…&t=<token> — a recorded over for
+         * the phone app's replay list. Needs the PTT key and the token
+         * from a logged-in (username + PIN) app socket that is still open. */
+        if (mg_match(hm->uri, mg_str("/ptt/api/recording"), NULL)) {
+            if (!ptt_app_key_ok(c, hm)) goto access_log_done;
+            char tok[40] = "";
+            if (mg_http_get_var(&hm->query, "t", tok, sizeof(tok)) <= 0 ||
+                !app_token_valid(tok)) {
+                mg_http_reply(c, 403, API_HEADERS, "{\"error\":\"log in on the app socket first\"}");
+                goto access_log_done;
+            }
+            handle_admin_api_recording(c, hm);
+            goto access_log_done;
+        }
+
+        /* ════════════════════════════════════════════════════════
          *  /admin/... routes -- ACL + Basic Auth
          * ════════════════════════════════════════════════════════ */
         if (mg_match(hm->uri, mg_str("/admin/#"), NULL) ||
@@ -2547,10 +3079,64 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
                 goto access_log_done;
             }
 
-            /* Check Basic Auth */
-            if (!check_basic_auth(hm)) {
-                send_basic_auth_required(c,
-                    mg_match(hm->uri, mg_str("/admin/api/#"), NULL) ? 1 : 0);
+            int is_admin_api = mg_match(hm->uri, mg_str("/admin/api/#"), NULL);
+
+            /* Login form and logout (only with [web] session_ttl set) */
+            if (g_session_ttl_s > 0 &&
+                mg_match(hm->uri, mg_str("/admin/login"), NULL)) {
+                if (mg_match(hm->method, mg_str("POST"), NULL))
+                    handle_admin_login_post(c, hm);
+                else
+                    handle_admin_login_page(c, hm);
+                goto access_log_done;
+            }
+            if (g_session_ttl_s > 0 &&
+                mg_match(hm->uri, mg_str("/admin/logout"), NULL)) {
+                handle_admin_logout(c, hm);
+                goto access_log_done;
+            }
+
+            /* Session cookie or Basic Auth */
+            int via_cookie = 0, retry_after = 0;
+            int auth = admin_authorize(c, hm, &via_cookie, &retry_after);
+            if (auth == ADMIN_AUTH_LOCKED) {
+                send_auth_locked(c, is_admin_api, retry_after);
+                goto access_log_done;
+            }
+            if (auth != ADMIN_AUTH_OK) {
+                char stale[WEB_SESSION_TOKEN_LEN + 1];
+                if (g_session_ttl_s > 0 && auth == ADMIN_AUTH_NONE &&
+                    !is_admin_api &&
+                    mg_match(hm->method, mg_str("GET"), NULL)) {
+                    /* Page load without credentials: go to the login form
+                     * and come back here afterwards. */
+                    char next[128], loc[160];
+                    sanitize_next(hm->uri.buf, hm->uri.len, next, sizeof(next));
+                    snprintf(loc, sizeof(loc), "/admin/login?next=%s", next);
+                    redirect_to(c, loc, NULL);
+                } else if (g_session_ttl_s > 0 && auth == ADMIN_AUTH_NONE &&
+                           session_cookie(hm, stale)) {
+                    /* Expired session: no Basic Auth challenge, so the
+                     * browser doesn't pop its password dialog over an
+                     * open dashboard. Reloading goes to the login form. */
+                    if (is_admin_api)
+                        mg_http_reply(c, 401, API_HEADERS,
+                                      "{\"error\":\"Session expired\"}");
+                    else
+                        mg_http_reply(c, 401, "Content-Type: text/plain\r\n",
+                                      "Session expired\n");
+                } else {
+                    send_basic_auth_required(c, is_admin_api);
+                }
+                goto access_log_done;
+            }
+
+            /* /admin/api/session — how this request was authenticated,
+             * so the pages can show a Log out button for cookie logins. */
+            if (mg_match(hm->uri, mg_str("/admin/api/session"), NULL)) {
+                mg_http_reply(c, 200, API_HEADERS,
+                              "{\"mode\":\"%s\",\"session_ttl\":%d}",
+                              via_cookie ? "cookie" : "basic", g_session_ttl_s);
                 goto access_log_done;
             }
 
@@ -2736,10 +3322,13 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
         ws_conn_state_t *st = calloc(1, sizeof(ws_conn_state_t));
         if (st) {
             st->magic = WS_PTT_MAGIC;
-            st->admin = (c->data[1] == 'A') ? 1 : 0;
+            st->admin = (c->data[1] == 'A' || c->data[1] == 'K') ? 1 : 0;
+            st->app   = (c->data[1] == 'K') ? 1 : 0;
+            if (st->app) atomic_fetch_add(&g_app_ws_count, 1);
             /* Admin WS: mark authenticated (HTTP Basic Auth already passed).
-             * user_id/user_name set later if WS auth command is sent (PTT page). */
-            if (st->admin)
+             * user_id/user_name set later if WS auth command is sent (PTT page).
+             * The PTT-key socket ('K') must still send user + PIN first. */
+            if (c->data[1] == 'A')
                 st->authenticated = 1;
             ws_set_state(c, st);
         }
@@ -2775,6 +3364,8 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
                         ws_handle_ptt_on(c, st);
                     else if (strcmp(cmd, "ptt_off") == 0)
                         ws_handle_ptt_off(c, st);
+                    else if (strcmp(cmd, "recent") == 0 && st->app && st->authenticated)
+                        ws_handle_recent(c, wm);
                     else
                         ws_send_json(c, "{\"ok\":false,\"error\":\"unknown cmd\"}");
                     free(cmd);
@@ -2803,8 +3394,15 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
             int plen = (int)(data->len - 1);
             for (struct mg_connection *t = c->mgr->conns; t != NULL; t = t->next) {
                 char tag = t->data[0];
-                if (tag == 'E' || (tag == 'P' && scope == 'P'))
+                if (tag == 'E' || (tag == 'P' && scope == 'P')) {
                     mg_printf(t, "data: %.*s\n\n", plen, payload);
+                } else if (tag == 'W') {
+                    /* Phone app socket: same feed as an admin dashboard,
+                     * once its user has logged in with username + PIN. */
+                    ws_conn_state_t *ws = ws_get_state(t);
+                    if (ws && ws->app && ws->authenticated)
+                        mg_ws_send(t, payload, (size_t)plen, WEBSOCKET_OP_TEXT);
+                }
             }
         }
     }
@@ -2822,8 +3420,16 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
                                 st->user_name);
                     st->ptt_held = 0;
                     if (g_ptt_holder == st) g_ptt_holder = NULL;
-                    /* Queue drains naturally; PTT releases when empty */
+                    /* Queue drains naturally; PTT releases when empty.
+                     * Close the virtual COR opened by ptt_on so ASR and
+                     * the recorder don't wait for a drop that never comes. */
+                    kerchevt_t vc = { .type = KERCHEVT_VCOR_DROP,
+                        .vcor = { .source = "web_ptt", .user_id = st->user_id } };
+                    kerchevt_fire(&vc);
                 }
+                if (st->app) atomic_fetch_sub(&g_app_ws_count, 1);
+                if (st->opus) atomic_fetch_sub(&g_opus_ws_count, 1);
+                if (st->dec) opus_decoder_destroy(st->dec);
                 free(st);
                 ws_conn_state_t *nil = NULL;
                 ws_set_state(c, nil);
@@ -2951,7 +3557,7 @@ static void sse_publish_impl(const char *type,
      * web_event_handler: 'P' = public+admin, 'E' = admin-only. We need
      * our own heap buffer here because the 520 B stack buffer in
      * web_event_handler is too small for large snapshots. */
-    if (atomic_load(&g_sse_count) <= 0) return;
+    if (atomic_load(&g_sse_count) + atomic_load(&g_app_ws_count) <= 0) return;
 
     char *wbuf = malloc((size_t)n + 2);
     if (!wbuf) return;
@@ -2975,6 +3581,36 @@ static void emit_snapshot_burst(struct mg_connection *c, int admin)
         mg_printf(c, "data: %.*s\n\n", (int)s->line_len, s->line);
     }
     pthread_mutex_unlock(&g_sse_snap_mutex);
+}
+
+/* Same replay for a phone app socket, one WebSocket text message per
+ * snapshot. The app is a trusted user (PTT key + username/PIN), so it
+ * gets the admin-scope snapshots too. Runs on the mongoose thread. */
+static void ws_emit_snapshot_burst(struct mg_connection *c)
+{
+    pthread_mutex_lock(&g_sse_snap_mutex);
+    for (int i = 0; i < g_sse_snap_count; i++) {
+        sse_snapshot_t *s = &g_sse_snaps[i];
+        if (!s->line || s->line_len == 0) continue;
+        mg_ws_send(c, s->line, s->line_len, WEBSOCKET_OP_TEXT);
+    }
+    pthread_mutex_unlock(&g_sse_snap_mutex);
+}
+
+/* Publish who is on the input right now, by name, so the phone app and
+ * dashboards needn't map user ids themselves. Cached as the "caller"
+ * snapshot; user_id 0 / empty name = nobody identified. */
+static void publish_caller_snapshot(int user_id)
+{
+    if (!g_core || !g_core->sse_publish) return;
+    const kerchunk_user_t *u = (user_id > 0 && g_core->user_lookup_by_id)
+        ? g_core->user_lookup_by_id(user_id) : NULL;
+    char name[96] = "";
+    if (u) json_escape_str(u->name, name, sizeof(name));
+    char payload[160];
+    snprintf(payload, sizeof(payload), "{\"user_id\":%d,\"name\":\"%s\"}",
+             u ? user_id : 0, name);
+    g_core->sse_publish("caller", payload, 1 /* names are admin-only */);
 }
 
 /* Build and publish the current status snapshot.
@@ -3051,6 +3687,12 @@ static void web_event_handler(const kerchevt_t *evt, void *ud)
     case KERCHEVT_RX_TIMEOUT:
         publish_status_snapshot();
         break;
+    case KERCHEVT_CALLER_IDENTIFIED:
+        publish_caller_snapshot(evt->caller.user_id);
+        break;
+    case KERCHEVT_CALLER_CLEARED:
+        publish_caller_snapshot(0);
+        break;
     case KERCHEVT_ANNOUNCEMENT:
         /* Refresh the snapshot when emergency mode flips so the
          * dashboard's emergency_expires_at field tracks the active
@@ -3064,7 +3706,7 @@ static void web_event_handler(const kerchevt_t *evt, void *ud)
         break;
     }
 
-    if (atomic_load(&g_sse_count) <= 0)
+    if (atomic_load(&g_sse_count) + atomic_load(&g_app_ws_count) <= 0)
         return;
 
     /* First byte of wakeup payload is the audience scope:
@@ -3158,6 +3800,30 @@ static int web_configure(const kerchunk_config_t *cfg)
 
 
 
+    /* [web] session_ttl: cookie login lifetime ("7d", "12h", seconds).
+     * Unset/0/off keeps Basic Auth only. A change to the credentials or
+     * the lifetime signs out every session. */
+    {
+        static char prev_user[64] = "", prev_pass[128] = "";
+        static int  prev_ttl = 0;
+        int ttl = web_session_parse_ttl(kerchunk_config_get(cfg, "web", "session_ttl"));
+        if (ttl < 0) {
+            g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
+                        "session_ttl: invalid value, cookie login disabled");
+            ttl = 0;
+        }
+        if (ttl != prev_ttl || strcmp(prev_user, g_auth_user) != 0 ||
+            strcmp(prev_pass, g_auth_password) != 0)
+            atomic_store(&g_sessions_reset, 1);
+        prev_ttl = ttl;
+        snprintf(prev_user, sizeof(prev_user), "%s", g_auth_user);
+        snprintf(prev_pass, sizeof(prev_pass), "%s", g_auth_password);
+        g_session_ttl_s = ttl;
+        if (ttl > 0)
+            g_core->log(KERCHUNK_LOG_INFO, LOG_MOD,
+                        "cookie login enabled: sessions last %ds", ttl);
+    }
+
     v = kerchunk_config_get(cfg, "web", "public_only");
     g_public_only = (v && strcmp(v, "on") == 0);
 
@@ -3203,7 +3869,22 @@ static int web_configure(const kerchunk_config_t *cfg)
     v = kerchunk_config_get(cfg, "web", "ptt_enabled");
     g_ptt_enabled = (v && strcmp(v, "on") == 0);
 
+    v = kerchunk_config_get(cfg, "web", "ptt_key");
+    g_ptt_key[0] = '\0';
+    if (v && *v) {
+        size_t klen = strlen(v);
+        if (klen < WEB_PTT_KEY_MIN_LEN || klen > WEB_PTT_KEY_MAX_LEN)
+            g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
+                        "ptt_key must be %d-%d characters; phone app socket off",
+                        WEB_PTT_KEY_MIN_LEN, WEB_PTT_KEY_MAX_LEN);
+        else
+            snprintf(g_ptt_key, sizeof(g_ptt_key), "%s", v);
+    }
+
     g_ptt_max_duration_s = kerchunk_config_get_duration_s(cfg, "web", "ptt_max_duration", 30);
+    g_app_opus_bitrate = kerchunk_config_get_int(cfg, "web", "app_opus_bitrate", 24000);
+    if (g_app_opus_bitrate < 6000) g_app_opus_bitrate = 6000;
+    if (g_app_opus_bitrate > 128000) g_app_opus_bitrate = 128000;
     g_ptt_priority = kerchunk_config_get_int(cfg, "web", "ptt_priority", KERCHUNK_PRI_NORMAL);
 
     v = kerchunk_config_get(cfg, "bulletin", "path");
@@ -3414,6 +4095,7 @@ static void web_unload(void)
         g_core->thread_stop(g_web_tid);
         g_core->thread_join(g_web_tid);
         g_web_tid = -1;
+        if (g_app_enc) { opus_encoder_destroy(g_app_enc); g_app_enc = NULL; }
     }
 
     /* Release any WebSocket PTT that was held during shutdown.
@@ -3476,8 +4158,10 @@ static int cli_web(int argc, const char **argv, kerchunk_resp_t *r)
     resp_int(r, "sse_clients", atomic_load(&g_sse_count));
     resp_int(r, "audio_clients", atomic_load(&g_ws_audio_count));
     resp_bool(r, "ptt_enabled", g_ptt_enabled);
+    resp_bool(r, "ptt_app", g_ptt_key[0] != 0);
     if (g_ptt_enabled) {
         resp_int(r, "ptt_max_duration", g_ptt_max_duration_s);
+        resp_int(r, "app_opus_bitrate", g_app_opus_bitrate);
         resp_int(r, "ptt_priority", g_ptt_priority);
     }
     if (g_static_dir[0])

@@ -107,7 +107,7 @@ Two styles:
 - `mock_fire_timer(timer_id)` simulates timer expiry
 - DSP tests use libplcode encoders to generate synthetic signals
 
-Suite currently runs 318 cases across both styles.
+Suite currently runs 375 cases across both styles.
 
 ## DTMF command registration
 
@@ -138,7 +138,7 @@ The NWS module needs libcurl: `make modules/mod_nws.so` uses `pkg-config --libs 
 
 ## Config
 
-INI format. Modules read config in their `configure()` callback via `kerchunk_config_get(cfg, "section", "key")`. Config buffer is 1024 bytes (supports long module load lists). Key sections: `[general]`, `[modules]`, `[audio]` (includes `sample_rate` default 48000), `[hid]`, `[repeater]`, `[txactivity]` (fused presence detector — end_silence_ms, end_silence_dtmf_ms, dtmf_grace_ms, trust_cos_bit), `[dtmf]` (decoder thresholds — hits_to_begin, misses_to_end, min_off_frames), `[web]`, `[weather]`, `[time]`, `[caller]`, `[recording]`, `[emergency]`, `[tts]`, `[asr]`, `[ai]`, `[nws]`, `[otp]`, `[stats]`, `[cdr]`, `[courtesy]`, `[gpio]`, `[logger]`, `[parrot]`, `[freeswitch]`, `[scrambler]`, `[sdr]`, `[pocsag]`, `[flex]`, `[aprs]`, `[poc]`, `[webhook]`, `[group.N]`, `[user.N]`.
+INI format. Modules read config in their `configure()` callback via `kerchunk_config_get(cfg, "section", "key")`. Config buffer is 1024 bytes (supports long module load lists). Key sections: `[general]`, `[modules]`, `[audio]` (includes `sample_rate` default 48000), `[hid]`, `[repeater]`, `[txactivity]` (fused presence detector — end_silence_ms, end_silence_dtmf_ms, end_silence_rx_ms, dtmf_grace_ms, trust_cos_bit), `[dtmf]` (decoder thresholds — hits_to_begin, misses_to_end, min_off_frames), `[web]`, `[weather]`, `[time]`, `[caller]`, `[recording]`, `[emergency]`, `[tts]`, `[asr]`, `[ai]`, `[nws]`, `[otp]`, `[stats]`, `[cdr]`, `[courtesy]`, `[gpio]`, `[logger]`, `[parrot]`, `[freeswitch]`, `[scrambler]`, `[sdr]`, `[pocsag]`, `[flex]`, `[aprs]`, `[poc]`, `[webhook]`, `[group.N]`, `[user.N]`.
 
 ## User DB & Groups
 

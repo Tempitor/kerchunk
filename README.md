@@ -653,6 +653,8 @@ Controls the IDLE/RECEIVING/TAIL_WAIT/HANG_WAIT/TIMEOUT RX state machine and clo
 | `timeout_time` | ms | `180000` | Time-out timer (3 min max) |
 | `cor_debounce` | ms | `150` | Kerchunk filter (0 to disable) |
 | `rekey_debounce` | ms | `0` | Rekey filter during tail/hang (0 to disable) |
+| `min_call` | ms | `0` | Shortest key-up that counts as a call (0 to disable). Shorter key-ups are relayed but not recorded, logged, counted or given an initial CW ID |
+| `queue_preempt` | string | `debounced` | `debounced` = a key-up only cuts off queued audio once the repeater accepts it; `immediate` = on the first COS tick |
 | `tx_delay` | ms | `100` | Silence after PTT assert before audio |
 | `tx_tail` | ms | `200` | Silence after audio before PTT release |
 | `software_relay` | on/off | `off` | Relay RX audio to TX in software |
@@ -676,6 +678,7 @@ mask.
 |-----|------|---------|-------------|
 | `end_silence_ms` | ms | `300` | Voice-mode unkey latency. All inputs must be quiet this long before TX_END fires. |
 | `end_silence_dtmf_ms` | ms | `1000` | DTMF-mode silence window (longer to absorb inter-tone gaps on tight-squelch radios). |
+| `end_silence_rx_ms` | ms | `0` | Minimum silence once the repeater has accepted the key-up (RECEIVING). Bridges short dropouts from weak, fading stations; unaccepted key-ups keep `end_silence_ms`. 0 = off. |
 | `dtmf_grace_ms` | ms | `3000` | How long after the last DTMF tone we stay in DTMF-patient mode. |
 | `trust_cos_bit` | on/off | `on` | Set off for radios whose COS bit lies; falls back to dtmf_active only. |
 
@@ -695,6 +698,7 @@ Interval capped at 15 min (FCC 95.1751).
 | `cwid_mode` | string | `always` | `always` = fixed timer, `on_call` = activity-triggered. `on_call` is the FCC-aligned default: a quiet repeater isn't "in operation" so doesn't need to ID. |
 | `cwid_interval` | duration | `10m` | ID interval. Accepts `15m`, `300s`, `600000` (ms). Capped at 15 min per FCC 95.1751. |
 | `cwid_tail` | duration | (interval) | on_call: delay before final ID after last activity |
+| `cwid_initial` | string | `always` | on_call: `if_due` skips the first-key-up ID when the last ID is newer than `cwid_interval` |
 | `cwid_wpm` | int | `20` | Words per minute (min 5) |
 | `cwid_freq` | Hz | `800` | Tone frequency |
 | `tx_ctcss` | int | -- | CTCSS freq x10 (e.g., 1318 = 131.8 Hz). Announced in voice ID as "PL 131.8" |
@@ -1028,7 +1032,7 @@ Embedded HTTP/HTTPS server with split public/admin architecture, JSON API, SSE e
 - **Coverage** (`admin/coverage.html`) — GMRS RF coverage planner with terrain analysis
 - **PTT** (`admin/ptt.html`) — WebSocket push-to-talk with mic capture and RX audio playback
 
-Public API routes (`/api/status`, `/api/weather`, `/api/nws`, `/api/audio` WebSocket listen-only, `POST /api/register`) require no authentication and do not expose sensitive data (API keys, etc). Admin API routes (`/admin/api/*`) require HTTP Basic Auth. The public `/api/audio` WebSocket is listen-only; PTT commands are only accepted on `/admin/api/audio`.
+Public API routes (`/api/status`, `/api/weather`, `/api/nws`, `/api/audio` WebSocket listen-only, `POST /api/register`) require no authentication and do not expose sensitive data (API keys, etc). Admin API routes (`/admin/api/*`) require HTTP Basic Auth, or the session cookie from the `/admin/login` form when `session_ttl` is set. The public `/api/audio` WebSocket is listen-only; PTT commands are only accepted on `/admin/api/audio`.
 
 Set `public_only = on` to block all `/admin/` access — for internet-facing deployments where admin is accessed via VPN.
 
@@ -1039,6 +1043,7 @@ Set `public_only = on` to block all `/admin/` access — for internet-facing dep
 | `bind` | string | `127.0.0.1` | Bind address (0.0.0.0 for external) |
 | `auth_user` | string | `admin` | HTTP Basic Auth username for /admin/ |
 | `auth_password` | string | | HTTP Basic Auth password for /admin/ |
+| `session_ttl` | duration | `0` | Cookie login lifetime for /admin/ (e.g. `7d`, max `30d`); `0` = Basic Auth only |
 | `admin_acl` | string | | CIDR list for admin IP restriction (empty = allow all) |
 | `public_only` | on/off | `off` | Block all /admin/ access |
 | `static_dir` | string | | Path to HTML/JS/CSS files |
@@ -1054,7 +1059,7 @@ Config section: `[web]`
 
 Public API: `GET /api/status`, `GET /api/weather`, `GET /api/nws`, `/api/audio` WebSocket (listen-only), `POST /api/register`
 
-Admin API: `GET /admin/api/status` (includes sensitive fields), `GET /admin/api/stats`, `GET /admin/api/users`, `GET /admin/api/groups`, `GET /admin/api/config`, `GET /admin/api/commands`, `GET /admin/api/events` (SSE), `GET /admin/api/sounds` (sound-tree for Play picker), `GET /admin/api/cdr/days`, `GET /admin/api/cdr?date=YYYY-MM-DD`, `GET /admin/api/recording?path=…&download=1` (Range-aware WAV streaming, sandboxed to `recordings_dir`), `/admin/api/audio` WebSocket (PTT), `POST /admin/api/cmd`, `POST /admin/api/config/reload`, CRUD `POST/PUT/DELETE /admin/api/users/{id}`, `POST/PUT/DELETE /admin/api/groups/{id}`
+Admin API: `GET /admin/api/status` (includes sensitive fields), `GET /admin/api/stats`, `GET /admin/api/users`, `GET /admin/api/groups`, `GET /admin/api/config`, `GET /admin/api/commands`, `GET /admin/api/events` (SSE), `GET /admin/api/session` (login mode: cookie or basic), `GET /admin/api/sounds` (sound-tree for Play picker), `GET /admin/api/cdr/days`, `GET /admin/api/cdr?date=YYYY-MM-DD`, `GET /admin/api/recording?path=…&download=1` (Range-aware WAV streaming, sandboxed to `recordings_dir`), `/admin/api/audio` WebSocket (PTT), `POST /admin/api/cmd`, `POST /admin/api/config/reload`, CRUD `POST/PUT/DELETE /admin/api/users/{id}`, `POST/PUT/DELETE /admin/api/groups/{id}`
 
 Admin pages: `/admin/` (dashboard), `/admin/users.html`, `/admin/cdr.html` (historical CDR browser with date picker, filters, inline WAV playback), `/admin/config.html`, `/admin/coverage.html`, `/admin/ptt.html`, `/admin/bulletin.html`
 
