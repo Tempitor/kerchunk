@@ -402,6 +402,7 @@ test_kerchunk_SOURCES = \
 	tests/test_integ_otp.c \
 	tests/test_integ_scrambler.c \
 	tests/test_integ_freeswitch.c \
+	tests/test_integ_webhook.c \
 	tests/test_txactivity.c \
 	tests/test_audio_ring.c \
 	tests/test_audio_tick_rx.c \
