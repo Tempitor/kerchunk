@@ -765,6 +765,7 @@ All GPIO pins are 3.3V logic. Use a relay board or transistor driver for loads t
 | `ptt_priority` | `2` | Queue priority for PTT audio |
 | `ptt_key` | (none) | Secret (16-128 chars) for the phone PTT app socket `/ptt/api/audio`; empty = off. See "Phone PTT app" below |
 | `app_opus_bitrate` | 24000 | Opus bitrate (6000-128000 bit/s) for phone app sockets that ask for Opus |
+| `app_dir` | (off) | Directory holding phone app builds named `kerchunk-ptt-<x.y.z>.apk`; the newest is offered to the app as an update |
 | `registration_enabled` | `off` | Enable public user self-registration |
 
 #### `[webhook]` -- Webhook Notifications
@@ -1093,6 +1094,15 @@ long random string (for example `openssl rand -hex 24`) and `ptt_enabled = on`.
   The auth reply's `token` plus the key fetch one:
   `GET /ptt/api/recording?path=<recording>&t=<token>` with the Bearer key.
   The token works only while that logged-in socket stays open.
+- Transcripts: `{"cmd":"transcripts","n":50}` (after login) returns the
+  last 50 speech-to-text results (`announcement` events with source `asr`)
+  newest first, each `{"ts","caller","text"}`; `caller` is the user
+  identified during that over, or empty. Kept in memory only, so a
+  restart clears it.
+- Updates: with `[web] app_dir` set, `GET /ptt/api/app/info` (Bearer key)
+  returns `{"version","file","size","sha256"}` for the newest
+  `kerchunk-ptt-<x.y.z>.apk` there, and `GET /ptt/api/app/apk` downloads it.
+  Copy each new build into that directory; the app offers it on connect.
 
 #### Admin Dashboard
 

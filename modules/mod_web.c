@@ -35,6 +35,7 @@
 #include <time.h>
 #include <ctype.h>
 #include <opus/opus.h>
+#include <openssl/evp.h>
 
 #define LOG_MOD "web"
 
@@ -86,6 +87,7 @@ static char g_auth_password[128] = "";
  * Empty = that socket is off. It opens the audio socket and nothing else. */
 static char g_ptt_key[WEB_PTT_KEY_MAX_LEN + 1] = "";
 static int  g_app_opus_bitrate = 24000;   /* [web] app_opus_bitrate */
+static char g_app_dir[256] = "";           /* [web] app_dir: phone app APKs */
 static OpusEncoder *g_app_enc;            /* shared: one encode per frame for all Opus sockets */
 static atomic_int   g_opus_ws_count;
 static int  g_public_only    = 0;
@@ -2659,6 +2661,189 @@ static void ws_handle_recent(struct mg_connection *c, struct mg_ws_message *wm)
     free(buf);
 }
 
+/* ── Transcript history for the phone app ──
+ * The last TRANSCRIPT_MAX speech-to-text results (announcement source
+ * "asr"), with the caller identified during that over, so a phone that
+ * just connected can show what was said before it joined. Kept in
+ * memory only; written from the event thread, read on the mongoose
+ * thread, hence the mutex. */
+#define TRANSCRIPT_MAX 50
+typedef struct {
+    time_t ts;
+    char   caller[64];
+    char   text[400];
+} transcript_row_t;
+
+static transcript_row_t g_tr[TRANSCRIPT_MAX];
+static int              g_tr_count;          /* total ever stored */
+static char             g_tr_caller[64];     /* caller of the current/last over */
+static pthread_mutex_t  g_tr_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void transcript_note_caller(const char *name)
+{
+    pthread_mutex_lock(&g_tr_mutex);
+    snprintf(g_tr_caller, sizeof(g_tr_caller), "%s", name ? name : "");
+    pthread_mutex_unlock(&g_tr_mutex);
+}
+
+static void transcript_store(const char *text)
+{
+    if (!text || !*text) return;
+    pthread_mutex_lock(&g_tr_mutex);
+    transcript_row_t *r = &g_tr[g_tr_count % TRANSCRIPT_MAX];
+    r->ts = time(NULL);
+    snprintf(r->caller, sizeof(r->caller), "%s", g_tr_caller);
+    snprintf(r->text, sizeof(r->text), "%s", text);
+    g_tr_count++;
+    pthread_mutex_unlock(&g_tr_mutex);
+}
+
+/* {"cmd":"transcripts","n":50} → {"transcripts":[newest first...]} */
+static void ws_handle_transcripts(struct mg_connection *c, struct mg_ws_message *wm)
+{
+    double nd = TRANSCRIPT_MAX;
+    mg_json_get_num(wm->data, "$.n", &nd);
+    int max = (int)nd;
+    if (max < 1) max = 1;
+    if (max > TRANSCRIPT_MAX) max = TRANSCRIPT_MAX;
+
+    size_t cap = 65536;
+    char *buf = malloc(cap);
+    if (!buf) return;
+    size_t len = (size_t)snprintf(buf, cap, "{\"transcripts\":[");
+    pthread_mutex_lock(&g_tr_mutex);
+    int have = g_tr_count < TRANSCRIPT_MAX ? g_tr_count : TRANSCRIPT_MAX;
+    if (have > max) have = max;
+    for (int i = 0; i < have; i++) {
+        const transcript_row_t *r = &g_tr[(g_tr_count - 1 - i) % TRANSCRIPT_MAX];
+        char ec[160], et[900];
+        json_escape_str(r->caller, ec, sizeof(ec));
+        json_escape_str(r->text, et, sizeof(et));
+        int n = snprintf(buf + len, cap - len, "%s{\"ts\":%ld,\"caller\":\"%s\",\"text\":\"%s\"}",
+                         i ? "," : "", (long)r->ts, ec, et);
+        if (n <= 0 || len + (size_t)n >= cap - 4) break;
+        len += (size_t)n;
+    }
+    pthread_mutex_unlock(&g_tr_mutex);
+    len += (size_t)snprintf(buf + len, cap - len, "]}");
+    mg_ws_send(c, buf, len, WEBSOCKET_OP_TEXT);
+    free(buf);
+}
+
+/* ── Phone app updates ([web] app_dir) ──
+ * The newest kerchunk-ptt-<major>.<minor>.<patch>.apk in app_dir is
+ * offered to the app: GET /ptt/api/app/info → {"version","size","sha256"},
+ * GET /ptt/api/app/apk → the file. Both need the PTT key. */
+typedef struct { int v[3]; char name[128]; } app_apk_t;
+
+static int app_apk_parse(const char *name, int v[3])
+{
+    size_t n = strlen(name);
+    if (strncmp(name, "kerchunk-ptt-", 13) != 0 || n < 18 ||
+        strcmp(name + n - 4, ".apk") != 0)
+        return 0;
+    char tail[8];
+    return sscanf(name + 13, "%d.%d.%d%7s", &v[0], &v[1], &v[2], tail) == 4 &&
+           strcmp(tail, ".apk") == 0 && v[0] >= 0 && v[1] >= 0 && v[2] >= 0;
+}
+
+static int app_apk_newest(app_apk_t *out)
+{
+    if (!g_app_dir[0]) return 0;
+    DIR *d = opendir(g_app_dir);
+    if (!d) return 0;
+    int found = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        int v[3];
+        if (!app_apk_parse(e->d_name, v)) continue;
+        int newer = !found || v[0] > out->v[0] ||
+            (v[0] == out->v[0] && (v[1] > out->v[1] ||
+             (v[1] == out->v[1] && v[2] > out->v[2])));
+        if (!newer) continue;
+        memcpy(out->v, v, sizeof(v));
+        snprintf(out->name, sizeof(out->name), "%s", e->d_name);
+        found = 1;
+    }
+    closedir(d);
+    return found;
+}
+
+/* SHA-256 of a file as lowercase hex, cached by path + size + mtime. */
+static int app_apk_sha256(const char *path, char hex[65], long *size)
+{
+    static char   c_path[512];
+    static off_t  c_size;
+    static time_t c_mtime;
+    static char   c_hex[65];
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    *size = (long)st.st_size;
+    if (strcmp(c_path, path) == 0 && c_size == st.st_size && c_mtime == st.st_mtime) {
+        memcpy(hex, c_hex, 65);
+        return 1;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    int ok = ctx && EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1;
+    unsigned char buf[16384];
+    size_t n;
+    while (ok && (n = fread(buf, 1, sizeof(buf), fp)) > 0)
+        ok = EVP_DigestUpdate(ctx, buf, n) == 1;
+    if (ok && ferror(fp)) ok = 0;
+    unsigned char md[32];
+    unsigned int mdlen = 0;
+    if (ok) ok = EVP_DigestFinal_ex(ctx, md, &mdlen) == 1 && mdlen == 32;
+    EVP_MD_CTX_free(ctx);
+    fclose(fp);
+    if (!ok) return 0;
+    for (int i = 0; i < 32; i++) snprintf(hex + i * 2, 3, "%02x", md[i]);
+    snprintf(c_path, sizeof(c_path), "%s", path);
+    c_size = st.st_size;
+    c_mtime = st.st_mtime;
+    memcpy(c_hex, hex, 65);
+    return 1;
+}
+
+static void handle_ptt_app_info(struct mg_connection *c)
+{
+    app_apk_t a;
+    if (!app_apk_newest(&a)) {
+        mg_http_reply(c, 404, API_HEADERS, "{\"error\":\"no app in app_dir\"}");
+        return;
+    }
+    char path[512], hex[65];
+    long size = 0;
+    snprintf(path, sizeof(path), "%s/%s", g_app_dir, a.name);
+    if (!app_apk_sha256(path, hex, &size)) {
+        mg_http_reply(c, 500, API_HEADERS, "{\"error\":\"cannot read app\"}");
+        return;
+    }
+    mg_http_reply(c, 200, API_HEADERS,
+                  "{\"version\":\"%d.%d.%d\",\"file\":\"%s\",\"size\":%ld,\"sha256\":\"%s\"}",
+                  a.v[0], a.v[1], a.v[2], a.name, size, hex);
+}
+
+static void handle_ptt_app_apk(struct mg_connection *c, struct mg_http_message *hm)
+{
+    app_apk_t a;
+    if (!app_apk_newest(&a)) {
+        mg_http_reply(c, 404, API_HEADERS, "{\"error\":\"no app in app_dir\"}");
+        return;
+    }
+    char path[512], hdr[256];
+    snprintf(path, sizeof(path), "%s/%s", g_app_dir, a.name);
+    snprintf(hdr, sizeof(hdr),
+             "Content-Disposition: attachment; filename=\"%s\"\r\n"
+             "Cache-Control: no-store\r\n", a.name);
+    struct mg_http_serve_opts opts = {
+        .mime_types = "apk=application/vnd.android.package-archive",
+        .extra_headers = hdr,
+    };
+    mg_http_serve_file(c, hm, path, &opts);
+}
+
 /* A recording token belongs to a logged-in phone app socket that is
  * still open. Constant-time compare per socket. */
 static int app_token_valid(const char *tok)
@@ -3042,6 +3227,18 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
             goto access_log_done;
         }
 
+        /* GET /ptt/api/app/info and /ptt/api/app/apk — newest phone app
+         * build in [web] app_dir, for one-tap updates. PTT key only. */
+        if (mg_match(hm->uri, mg_str("/ptt/api/app/info"), NULL) ||
+            mg_match(hm->uri, mg_str("/ptt/api/app/apk"), NULL)) {
+            if (!ptt_app_key_ok(c, hm)) goto access_log_done;
+            if (mg_match(hm->uri, mg_str("/ptt/api/app/info"), NULL))
+                handle_ptt_app_info(c);
+            else
+                handle_ptt_app_apk(c, hm);
+            goto access_log_done;
+        }
+
         /* GET /ptt/api/recording?path=…&t=<token> — a recorded over for
          * the phone app's replay list. Needs the PTT key and the token
          * from a logged-in (username + PIN) app socket that is still open. */
@@ -3366,6 +3563,8 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
                         ws_handle_ptt_off(c, st);
                     else if (strcmp(cmd, "recent") == 0 && st->app && st->authenticated)
                         ws_handle_recent(c, wm);
+                    else if (strcmp(cmd, "transcripts") == 0 && st->app && st->authenticated)
+                        ws_handle_transcripts(c, wm);
                     else
                         ws_send_json(c, "{\"ok\":false,\"error\":\"unknown cmd\"}");
                     free(cmd);
@@ -3676,6 +3875,9 @@ static void web_event_handler(const kerchevt_t *evt, void *ud)
      * still gets the current snapshot in their emit_snapshot_burst. */
     switch (evt->type) {
     case KERCHEVT_COR_ASSERT:
+        transcript_note_caller("");  /* new over: caller unknown until identified */
+        publish_status_snapshot();
+        break;
     case KERCHEVT_COR_DROP:
     case KERCHEVT_PTT_ASSERT:
     case KERCHEVT_PTT_DROP:
@@ -3687,9 +3889,13 @@ static void web_event_handler(const kerchevt_t *evt, void *ud)
     case KERCHEVT_RX_TIMEOUT:
         publish_status_snapshot();
         break;
-    case KERCHEVT_CALLER_IDENTIFIED:
+    case KERCHEVT_CALLER_IDENTIFIED: {
+        const kerchunk_user_t *u = (evt->caller.user_id > 0 && g_core->user_lookup_by_id)
+            ? g_core->user_lookup_by_id(evt->caller.user_id) : NULL;
+        transcript_note_caller(u ? u->name : "");
         publish_caller_snapshot(evt->caller.user_id);
         break;
+    }
     case KERCHEVT_CALLER_CLEARED:
         publish_caller_snapshot(0);
         break;
@@ -3701,6 +3907,9 @@ static void web_event_handler(const kerchevt_t *evt, void *ud)
         if (evt->announcement.source &&
             strcmp(evt->announcement.source, "emergency") == 0)
             publish_status_snapshot();
+        if (evt->announcement.source &&
+            strcmp(evt->announcement.source, "asr") == 0)
+            transcript_store(evt->announcement.description);
         break;
     default:
         break;
@@ -3886,6 +4095,8 @@ static int web_configure(const kerchunk_config_t *cfg)
     if (g_app_opus_bitrate < 6000) g_app_opus_bitrate = 6000;
     if (g_app_opus_bitrate > 128000) g_app_opus_bitrate = 128000;
     g_ptt_priority = kerchunk_config_get_int(cfg, "web", "ptt_priority", KERCHUNK_PRI_NORMAL);
+    v = kerchunk_config_get(cfg, "web", "app_dir");
+    snprintf(g_app_dir, sizeof(g_app_dir), "%s", (v && *v) ? v : "");
 
     v = kerchunk_config_get(cfg, "bulletin", "path");
     if (v && *v) snprintf(g_bulletin_path, sizeof(g_bulletin_path), "%s", v);
@@ -4162,6 +4373,7 @@ static int cli_web(int argc, const char **argv, kerchunk_resp_t *r)
     if (g_ptt_enabled) {
         resp_int(r, "ptt_max_duration", g_ptt_max_duration_s);
         resp_int(r, "app_opus_bitrate", g_app_opus_bitrate);
+        if (g_app_dir[0]) resp_str(r, "app_dir", g_app_dir);
         resp_int(r, "ptt_priority", g_ptt_priority);
     }
     if (g_static_dir[0])
