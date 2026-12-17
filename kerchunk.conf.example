@@ -171,6 +171,15 @@ relay_drain = 500ms              ; continue relaying after COR drop (0-5s)
 ;                                ; Mutes the end_silence / DTMF-patient wait after
 ;                                ; COS drops, i.e. the squelch tail when RX audio
 ;                                ; is unsquelched (discriminator / RXD LOW).
+; min_call = 0                   ; Shortest key-up that counts as a call (0 = off,
+;                                ; max 10s), e.g. 1500ms. Shorter key-ups are still
+;                                ; relayed but are not recorded, logged in the CDR,
+;                                ; counted as RX in stats, or given an on_call
+;                                ; initial CW ID (modules with use_repeater_debounce).
+; queue_preempt = debounced      ; debounced: a key-up only cuts off queued audio
+;                                ; (CW ID, TTS) once the repeater accepts it, so a
+;                                ; COS blip can't chop the CW ID and force a re-send.
+;                                ; immediate: cut on the first COS tick (old way).
 
 ; Closed repeater: require caller identification before allowing relay.
 ; When on, COR debounce is extended to at least 500ms for tone detection.
@@ -186,6 +195,9 @@ require_identification = off     ; on | off
 ;                                ;   3. Final ID cwid_tail after last activity, then silent
 cwid_interval = 10m              ; CW ID interval (accepts: 10m, 600000, 15m, etc.)
 ; cwid_tail = 10m               ; on_call: final ID delay after last TX (default=cwid_interval)
+; cwid_initial = always          ; on_call: "always" = step 1 on every first key-up
+;                                ; after idle. "if_due" = only if the last ID is at
+;                                ; least cwid_interval old.
 ; voice_id = on                  ; Speak frequency/PL via TTS after CW ID
 cwid_wpm = 20                    ; Morse code words per minute
 cwid_freq = 800                  ; CW tone frequency (Hz)

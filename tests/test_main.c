@@ -68,6 +68,7 @@ extern void test_audio_ring(void);
 extern void test_audio_tick_rx(void);
 extern void test_audio_tick_tx(void);
 extern void test_tx_state(void);
+extern void test_preempt(void);
 extern void test_integration(void);
 
 int main(void)
@@ -113,6 +114,9 @@ int main(void)
 
     printf("\nTX state machine tests:\n");
     test_tx_state();
+
+    printf("\nQueue preemption tests:\n");
+    test_preempt();
 
     printf("\nIntegration tests:\n");
     test_integration();

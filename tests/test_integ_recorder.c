@@ -172,6 +172,49 @@ void test_integ_recorder(void)
     test_assert(count_files(test_dir, "RX") == 1, "no recording");
     test_end();
 
+    /* 7. [repeater] min_call: short key-ups are not saved */
+    test_begin("recorder: key-up shorter than min_call discarded");
+    clean_dir(test_dir);
+    kerchunk_config_set(cfg, "repeater", "min_call", "1500");
+    recorder_configure(cfg);
+    {
+        kerchevt_t a = { .type = KERCHEVT_COR_ASSERT, .timestamp_us = 1000000 };
+        kerchevt_t d = { .type = KERCHEVT_COR_DROP,   .timestamp_us = 1900000 };
+        kerchevt_fire(&a);
+        feed_audio_frames(45);
+        kerchevt_fire(&d);
+    }
+    test_assert(count_files(test_dir, "RX") == 0, "short key-up was saved");
+    test_end();
+
+    test_begin("recorder: key-up at or above min_call saved");
+    {
+        kerchevt_t a = { .type = KERCHEVT_COR_ASSERT, .timestamp_us = 5000000 };
+        kerchevt_t d = { .type = KERCHEVT_COR_DROP,   .timestamp_us = 6600000 };
+        kerchevt_fire(&a);
+        feed_audio_frames(80);
+        kerchevt_fire(&d);
+    }
+    test_assert(count_files(test_dir, "RX") == 1, "long key-up not saved");
+    test_end();
+
+    test_begin("recorder: min_call ignored with use_repeater_debounce=off");
+    clean_dir(test_dir);
+    kerchunk_config_set(cfg, "recording", "use_repeater_debounce", "off");
+    recorder_configure(cfg);
+    {
+        kerchevt_t a = { .type = KERCHEVT_COR_ASSERT, .timestamp_us = 9000000 };
+        kerchevt_t d = { .type = KERCHEVT_COR_DROP,   .timestamp_us = 9500000 };
+        kerchevt_fire(&a);
+        feed_audio_frames(25);
+        kerchevt_fire(&d);
+    }
+    test_assert(count_files(test_dir, "RX") == 1, "should keep every key-up");
+    kerchunk_config_set(cfg, "recording", "use_repeater_debounce", "on");
+    kerchunk_config_set(cfg, "repeater", "min_call", "0");
+    recorder_configure(cfg);
+    test_end();
+
     /* Cleanup */
     mod_recorder.unload();
     kerchevt_shutdown();
