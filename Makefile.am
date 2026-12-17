@@ -299,7 +299,7 @@ modules_mod_web_la_CFLAGS        = $(MOD_CFLAGS) -Ivendor \
 				   -Wno-pedantic \
 				   $(OPENSSL_CFLAGS)
 modules_mod_web_la_LDFLAGS       = $(MOD_LDFLAGS)
-modules_mod_web_la_LIBADD        = $(PLCODE_LIBS) $(OPENSSL_LIBS)
+modules_mod_web_la_LIBADD        = $(PLCODE_LIBS) $(OPENSSL_LIBS) $(OPUS_LIBS)
 
 # --- SDR module (conditional on rtlsdr) ---
 

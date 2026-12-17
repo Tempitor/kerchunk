@@ -34,6 +34,7 @@
 #include <errno.h>
 #include <time.h>
 #include <ctype.h>
+#include <opus/opus.h>
 
 #define LOG_MOD "web"
 
@@ -84,6 +85,9 @@ static char g_auth_password[128] = "";
 /* [web] ptt_key — secret for the phone PTT app's socket (/ptt/api/audio).
  * Empty = that socket is off. It opens the audio socket and nothing else. */
 static char g_ptt_key[WEB_PTT_KEY_MAX_LEN + 1] = "";
+static int  g_app_opus_bitrate = 24000;   /* [web] app_opus_bitrate */
+static OpusEncoder *g_app_enc;            /* shared: one encode per frame for all Opus sockets */
+static atomic_int   g_opus_ws_count;
 static int  g_public_only    = 0;
 static char g_static_dir[256] = "";
 static char g_tls_cert[256] = "";
@@ -173,6 +177,10 @@ typedef struct {
     size_t audio_len;    /* total samples queued (for duration tracking) */
     int    auth_failures;
     time_t last_auth_failure;
+    /* Phone app extras */
+    int    opus;          /* 1: audio both ways is Opus (0x03 down, 0x04 up) */
+    OpusDecoder *dec;     /* uplink decoder when opus */
+    char   token[33];     /* hex; lets this socket's user fetch recordings */
 } ws_conn_state_t;
 
 /* Only one user can transmit via WebSocket PTT at a time.
@@ -180,7 +188,10 @@ typedef struct {
  * (single-threaded), so no mutex is needed. The one exception is
  * web_unload() which runs on the main thread — see comment there.
  * At shutdown no new events arrive so the race window is benign. */
-static ws_conn_state_t *g_ptt_holder;  /* NULL = channel free */
+static ws_conn_state_t *g_ptt_holder;
+
+static int  app_opus_ready(void);
+static void ws_handle_recent(struct mg_connection *c, struct mg_ws_message *wm);  /* NULL = channel free */
 
 /* Store/retrieve state pointer in c->data.
  * data[0] = 'W' tag for WebSocket connections (vs 'E' for SSE).
@@ -239,9 +250,23 @@ static void ws_flush_ring(void)
         g_ws_seq++;
         memcpy(msg + 4, s->samples, frame_bytes);
 
+        /* Phone app sockets that asked for Opus get the same frame,
+         * encoded once: [0x03][dir][seq lo][seq hi][opus packet]. */
+        uint8_t omsg[4 + 1500];
+        int olen = -1;
+        if (g_app_enc && atomic_load(&g_opus_ws_count) > 0) {
+            olen = opus_encode(g_app_enc, s->samples, fs, omsg + 4, 1500);
+            omsg[0] = 0x03; omsg[1] = msg[1]; omsg[2] = msg[2]; omsg[3] = msg[3];
+        }
+
         for (struct mg_connection *c = g_mgr.conns; c != NULL; c = c->next) {
-            if (ws_get_state(c))
+            ws_conn_state_t *cs = ws_get_state(c);
+            if (!cs) continue;
+            if (cs->opus) {
+                if (olen > 0) mg_ws_send(c, omsg, 4 + (size_t)olen, WEBSOCKET_OP_BINARY);
+            } else {
                 mg_ws_send(c, msg, msg_size, WEBSOCKET_OP_BINARY);
+            }
         }
 
         r = (r + 1) & WS_RING_MASK;
@@ -370,6 +395,26 @@ static void ws_handle_auth(struct mg_connection *c, ws_conn_state_t *st,
     st->user_id = found->id;
     snprintf(st->user_name, sizeof(st->user_name), "%s", found->name);
 
+    /* Phone app: optional Opus audio and a token for fetching recordings. */
+    if (st->app) {
+        char *codec = mg_json_get_str(wm->data, "$.codec");
+        if (codec && strcmp(codec, "opus") == 0 && !st->opus && app_opus_ready()) {
+            int err = 0;
+            st->dec = opus_decoder_create(g_core->sample_rate, 1, &err);
+            if (st->dec && err == OPUS_OK) {
+                st->opus = 1;
+                atomic_fetch_add(&g_opus_ws_count, 1);
+            } else if (st->dec) {
+                opus_decoder_destroy(st->dec); st->dec = NULL;
+            }
+        }
+        free(codec);
+        uint8_t rnd[16];
+        if (!st->token[0] && mg_random(rnd, sizeof(rnd)))
+            for (int i = 0; i < 16; i++)
+                snprintf(st->token + i * 2, 3, "%02x", rnd[i]);
+    }
+
     /* Do NOT fire KERCHEVT_CALLER_IDENTIFIED here — that event is for
      * radio caller identification (COR cycle).  Web auth is tracked
      * separately for CDR via the announcement event on PTT off. */
@@ -379,10 +424,12 @@ static void ws_handle_auth(struct mg_connection *c, ws_conn_state_t *st,
 
     ws_send_json(c, "{\"ok\":true,\"user\":\"%s\",\"ptt_enabled\":%s,"
                  "\"sample_rate\":%d,\"frame_samples\":%d,"
-                 "\"max_duration\":%d}",
+                 "\"max_duration\":%d,\"codec\":\"%s\",\"opus_bitrate\":%d,"
+                 "\"token\":\"%s\"}",
                  st->user_name, g_ptt_enabled ? "true" : "false",
                  g_core->sample_rate, g_core->frame_samples,
-                 g_ptt_max_duration_s);
+                 g_ptt_max_duration_s, st->opus ? "opus" : "pcm",
+                 st->opus ? g_app_opus_bitrate : 0, st->token);
 
     /* The phone app gets the live event feed once the user is known:
      * start with the cached snapshots (status, current caller, ...). */
@@ -473,6 +520,16 @@ static void ws_handle_audio_frame(ws_conn_state_t *st,
 {
     if (!st->ptt_held) return;
     int fs = g_core->frame_samples;
+    if (st->opus && len > 1 && data[0] == 0x04) {
+        size_t max_samples = (size_t)g_ptt_max_duration_s * (size_t)g_core->sample_rate;
+        if (st->audio_len >= max_samples) return;
+        int16_t pcm[KERCHUNK_MAX_FRAME_SAMPLES];
+        int n = opus_decode(st->dec, data + 1, (opus_int32)(len - 1), pcm, fs, 0);
+        if (n != fs) return;
+        kerchunk_queue_add_buffer_src(pcm, fs, g_ptt_priority, 0, "web_ptt");
+        st->audio_len += fs;
+        return;
+    }
     size_t expected_len = 1 + (size_t)fs * 2;  /* 1 tag + frame_samples * 2 bytes */
     if (len != expected_len || data[0] != 0x02) return;
 
@@ -2491,6 +2548,172 @@ static void handle_admin_api_cdr(struct mg_connection *c,
     free(body);
 }
 
+/* ── Phone app: Opus, recent recordings ── */
+
+/* Shared Opus encoder for app sockets, created on first use. Opus needs
+ * 8/12/16/24/48 kHz and a 2.5-60 ms frame; otherwise apps stay on PCM. */
+static int app_opus_ready(void)
+{
+    int sr = g_core->sample_rate, fs = g_core->frame_samples;
+    if (sr != 8000 && sr != 12000 && sr != 16000 && sr != 24000 && sr != 48000)
+        return 0;
+    int tenths_ms = fs * 10000 / sr;   /* frame length in 0.1 ms */
+    if (fs * 10000 % sr != 0 || (tenths_ms != 25 && tenths_ms != 50 && tenths_ms != 100 &&
+        tenths_ms != 200 && tenths_ms != 400 && tenths_ms != 600))
+        return 0;
+    if (!g_app_enc) {
+        int err = 0;
+        g_app_enc = opus_encoder_create(sr, 1, OPUS_APPLICATION_VOIP, &err);
+        if (!g_app_enc || err != OPUS_OK) { g_app_enc = NULL; return 0; }
+    }
+    opus_encoder_ctl(g_app_enc, OPUS_SET_BITRATE(g_app_opus_bitrate));
+    opus_encoder_ctl(g_app_enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+    return 1;
+}
+
+#define RECENT_MAX 20
+
+typedef struct {
+    long ts;
+    char time[16];
+    int  user_id;
+    char name[64];
+    char method[16];
+    char dur[16];
+    char rec[256];
+} recent_row_t;
+
+/* Recorded overs from people (not TX/system rows), oldest first, from
+ * one day's CDR file into a ring of the newest `max`. */
+static void recent_scan_day(const char *date, recent_row_t *ring, int max, int *count)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s.csv", cdr_dir(), date);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    char line[2048];
+    int header = 1;
+    while (fgets(line, sizeof(line), fp)) {
+        if (header) { header = 0; continue; }
+        char *cols[12] = {0};
+        if (csv_split_row(line, cols, 12) < 11) continue;
+        if (!cols[10][0] || strcmp(cols[5], "TX") == 0 || strcmp(cols[4], "system") == 0)
+            continue;
+        size_t rl = strlen(cols[10]);
+        while (rl && (cols[10][rl - 1] == '\n' || cols[10][rl - 1] == '\r')) cols[10][--rl] = '\0';
+        if (rl < 4 || strcmp(cols[10] + rl - 4, ".wav") != 0) continue;
+        recent_row_t *r = &ring[*count % max];
+        r->ts = atol(cols[0]);
+        snprintf(r->time, sizeof(r->time), "%s", cols[2]);
+        r->user_id = atoi(cols[3]);
+        snprintf(r->name, sizeof(r->name), "%s", cols[4]);
+        snprintf(r->method, sizeof(r->method), "%s", cols[5]);
+        snprintf(r->dur, sizeof(r->dur), "%s", cols[6]);
+        snprintf(r->rec, sizeof(r->rec), "%s", cols[10]);
+        (*count)++;
+    }
+    fclose(fp);
+}
+
+/* {"cmd":"recent","n":10} → {"recent":[newest first...]} from yesterday + today. */
+static void ws_handle_recent(struct mg_connection *c, struct mg_ws_message *wm)
+{
+    double nd = 10;
+    mg_json_get_num(wm->data, "$.n", &nd);
+    int max = (int)nd;
+    if (max < 1) max = 1;
+    if (max > RECENT_MAX) max = RECENT_MAX;
+
+    static recent_row_t ring[RECENT_MAX];
+    int count = 0;
+    time_t now = time(NULL);
+    for (int back = 1; back >= 0; back--) {
+        time_t t = now - back * 86400;
+        struct tm tm;
+        localtime_r(&t, &tm);
+        char date[16];
+        strftime(date, sizeof(date), "%Y-%m-%d", &tm);
+        recent_scan_day(date, ring, max, &count);
+    }
+
+    char *buf = malloc(16384);
+    if (!buf) return;
+    size_t len = (size_t)snprintf(buf, 16384, "{\"recent\":[");
+    int have = count < max ? count : max;
+    for (int i = 0; i < have; i++) {
+        const recent_row_t *r = &ring[(count - 1 - i) % max];
+        char en[160], em[48], er[600], ed[48];
+        json_escape_str(r->name, en, sizeof(en));
+        json_escape_str(r->method, em, sizeof(em));
+        json_escape_str(r->rec, er, sizeof(er));
+        json_escape_str(r->dur, ed, sizeof(ed));
+        int n = snprintf(buf + len, 16384 - len,
+            "%s{\"ts\":%ld,\"user_id\":%d,\"user_name\":\"%s\",\"method\":\"%s\","
+            "\"duration_s\":\"%s\",\"recording\":\"%s\"}",
+            i ? "," : "", r->ts, r->user_id, en, em, ed, er);
+        if (n <= 0 || len + (size_t)n >= 16384 - 4) break;
+        len += (size_t)n;
+    }
+    len += (size_t)snprintf(buf + len, 16384 - len, "]}");
+    mg_ws_send(c, buf, len, WEBSOCKET_OP_TEXT);
+    free(buf);
+}
+
+/* A recording token belongs to a logged-in phone app socket that is
+ * still open. Constant-time compare per socket. */
+static int app_token_valid(const char *tok)
+{
+    if (strlen(tok) != 32) return 0;
+    for (struct mg_connection *t = g_mgr.conns; t; t = t->next) {
+        ws_conn_state_t *ws = ws_get_state(t);
+        if (!ws || !ws->app || !ws->authenticated || !ws->token[0]) continue;
+        unsigned diff = 0;
+        for (int i = 0; i < 32; i++) diff |= (unsigned)(ws->token[i] ^ tok[i]);
+        if (diff == 0) return 1;
+    }
+    return 0;
+}
+
+
+/* PTT key check for /ptt/api/... : ACL, public_only, lockout, Bearer key.
+ * Replies and returns 0 on failure. */
+static int ptt_app_key_ok(struct mg_connection *c, struct mg_http_message *hm)
+{
+    if (!g_ptt_key[0] || !check_admin_acl(c)) {
+        mg_http_reply(c, 404, "Content-Type: text/plain\r\n", "Not found\n");
+        return 0;
+    }
+    if (g_public_only) {
+        mg_http_reply(c, 403, API_HEADERS,
+                      "{\"error\":\"Admin access disabled (public_only mode)\"}");
+        return 0;
+    }
+    char key[48];
+    client_key(c, key, sizeof(key));
+    time_t now = time(NULL);
+    int wait = web_throttle_check(&g_login_throttle, key, now);
+    if (wait > 0) {
+        send_auth_locked(c, 1, wait);
+        return 0;
+    }
+    struct mg_str *ah = mg_http_get_header(hm, "Authorization");
+    if (!ah || !web_bearer_matches(ah->buf, ah->len, g_ptt_key)) {
+        int lock = (ah && ah->len) ?
+            web_throttle_fail(&g_login_throttle, key, now) : 0;
+        if (lock > 0) {
+            g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
+                        "ptt app: too many wrong keys from %s, locked for %ds",
+                        key, lock);
+            send_auth_locked(c, 1, lock);
+        } else {
+            mg_http_reply(c, 401, API_HEADERS, "{\"error\":\"Invalid PTT key\"}");
+        }
+        return 0;
+    }
+    web_throttle_success(&g_login_throttle, key);
+    return 1;
+}
+
 static void handle_admin_api_recording(struct mg_connection *c,
                                         struct mg_http_message *hm)
 {
@@ -2813,42 +3036,24 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
          *  else. Same admin_acl and wrong-key lockout as /admin.
          * ════════════════════════════════════════════════════════ */
         if (mg_match(hm->uri, mg_str("/ptt/api/audio"), NULL)) {
-            if (!g_ptt_key[0] || !check_admin_acl(c)) {
-                mg_http_reply(c, 404, "Content-Type: text/plain\r\n",
-                              "Not found\n");
-                goto access_log_done;
-            }
-            if (g_public_only) {
-                mg_http_reply(c, 403, API_HEADERS,
-                              "{\"error\":\"Admin access disabled (public_only mode)\"}");
-                goto access_log_done;
-            }
-            char key[48];
-            client_key(c, key, sizeof(key));
-            time_t now = time(NULL);
-            int wait = web_throttle_check(&g_login_throttle, key, now);
-            if (wait > 0) {
-                send_auth_locked(c, 1, wait);
-                goto access_log_done;
-            }
-            struct mg_str *ah = mg_http_get_header(hm, "Authorization");
-            if (!ah || !web_bearer_matches(ah->buf, ah->len, g_ptt_key)) {
-                int lock = (ah && ah->len) ?
-                    web_throttle_fail(&g_login_throttle, key, now) : 0;
-                if (lock > 0) {
-                    g_core->log(KERCHUNK_LOG_WARN, LOG_MOD,
-                                "ptt app: too many wrong keys from %s, locked for %ds",
-                                key, lock);
-                    send_auth_locked(c, 1, lock);
-                } else {
-                    mg_http_reply(c, 401, API_HEADERS,
-                                  "{\"error\":\"Invalid PTT key\"}");
-                }
-                goto access_log_done;
-            }
-            web_throttle_success(&g_login_throttle, key);
+            if (!ptt_app_key_ok(c, hm)) goto access_log_done;
             c->data[1] = 'K';  /* Mark as PTT-app WebSocket */
             mg_ws_upgrade(c, hm, NULL);
+            goto access_log_done;
+        }
+
+        /* GET /ptt/api/recording?path=…&t=<token> — a recorded over for
+         * the phone app's replay list. Needs the PTT key and the token
+         * from a logged-in (username + PIN) app socket that is still open. */
+        if (mg_match(hm->uri, mg_str("/ptt/api/recording"), NULL)) {
+            if (!ptt_app_key_ok(c, hm)) goto access_log_done;
+            char tok[40] = "";
+            if (mg_http_get_var(&hm->query, "t", tok, sizeof(tok)) <= 0 ||
+                !app_token_valid(tok)) {
+                mg_http_reply(c, 403, API_HEADERS, "{\"error\":\"log in on the app socket first\"}");
+                goto access_log_done;
+            }
+            handle_admin_api_recording(c, hm);
             goto access_log_done;
         }
 
@@ -3159,6 +3364,8 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
                         ws_handle_ptt_on(c, st);
                     else if (strcmp(cmd, "ptt_off") == 0)
                         ws_handle_ptt_off(c, st);
+                    else if (strcmp(cmd, "recent") == 0 && st->app && st->authenticated)
+                        ws_handle_recent(c, wm);
                     else
                         ws_send_json(c, "{\"ok\":false,\"error\":\"unknown cmd\"}");
                     free(cmd);
@@ -3221,6 +3428,8 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
                     kerchevt_fire(&vc);
                 }
                 if (st->app) atomic_fetch_sub(&g_app_ws_count, 1);
+                if (st->opus) atomic_fetch_sub(&g_opus_ws_count, 1);
+                if (st->dec) opus_decoder_destroy(st->dec);
                 free(st);
                 ws_conn_state_t *nil = NULL;
                 ws_set_state(c, nil);
@@ -3673,6 +3882,9 @@ static int web_configure(const kerchunk_config_t *cfg)
     }
 
     g_ptt_max_duration_s = kerchunk_config_get_duration_s(cfg, "web", "ptt_max_duration", 30);
+    g_app_opus_bitrate = kerchunk_config_get_int(cfg, "web", "app_opus_bitrate", 24000);
+    if (g_app_opus_bitrate < 6000) g_app_opus_bitrate = 6000;
+    if (g_app_opus_bitrate > 128000) g_app_opus_bitrate = 128000;
     g_ptt_priority = kerchunk_config_get_int(cfg, "web", "ptt_priority", KERCHUNK_PRI_NORMAL);
 
     v = kerchunk_config_get(cfg, "bulletin", "path");
@@ -3883,6 +4095,7 @@ static void web_unload(void)
         g_core->thread_stop(g_web_tid);
         g_core->thread_join(g_web_tid);
         g_web_tid = -1;
+        if (g_app_enc) { opus_encoder_destroy(g_app_enc); g_app_enc = NULL; }
     }
 
     /* Release any WebSocket PTT that was held during shutdown.
@@ -3948,6 +4161,7 @@ static int cli_web(int argc, const char **argv, kerchunk_resp_t *r)
     resp_bool(r, "ptt_app", g_ptt_key[0] != 0);
     if (g_ptt_enabled) {
         resp_int(r, "ptt_max_duration", g_ptt_max_duration_s);
+        resp_int(r, "app_opus_bitrate", g_app_opus_bitrate);
         resp_int(r, "ptt_priority", g_ptt_priority);
     }
     if (g_static_dir[0])
