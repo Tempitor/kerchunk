@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="icon" href="/favicon.ico" type="image/x-icon">
+<title>Kerchunk Admin Login</title>
+<style>
+:root { --bg: #0d1117; --card: #161b22; --border: #30363d; --text: #c9d1d9;
+        --dim: #8b949e; --accent: #58a6ff; --red: #f85149; --green: #3fb950; }
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: -apple-system, 'Segoe UI', system-ui, sans-serif;
+       background: var(--bg); color: var(--text); padding: 16px;
+       min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+        padding: 24px; width: 100%; max-width: 360px; }
+h1 { font-size: 20px; margin-bottom: 4px; }
+.sub { color: var(--dim); font-size: 14px; margin-bottom: 20px; }
+label { display: block; font-size: 13px; color: var(--dim); margin: 12px 0 4px; }
+input { width: 100%; padding: 10px 12px; background: var(--bg); color: var(--text);
+        border: 1px solid var(--border); border-radius: 6px; font-size: 16px; }
+input:focus { outline: none; border-color: var(--accent); }
+button { width: 100%; margin-top: 20px; padding: 10px; background: var(--accent); color: #000;
+         border: none; border-radius: 6px; font-size: 16px; font-weight: 600; cursor: pointer; }
+.msg { margin-top: 14px; font-size: 14px; min-height: 1.2em; }
+.msg.err { color: var(--red); }
+.msg.ok { color: var(--green); }
+.back { display: block; margin-top: 16px; font-size: 13px; color: var(--dim); text-align: center; }
+</style>
+</head>
+<body>
+<form class="card" method="post" action="/admin/login">
+  <h1>Kerchunk Admin</h1>
+  <div class="sub">Sign in to the dashboard</div>
+  <label for="user">Username</label>
+  <input id="user" name="user" type="text" autocomplete="username" autocapitalize="none" required autofocus>
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>
+  <input id="next" name="next" type="hidden" value="/admin/">
+  <button type="submit">Sign in</button>
+  <div id="msg" class="msg"></div>
+  <a class="back" href="/">Public page</a>
+</form>
+<script>
+(function () {
+  var q = new URLSearchParams(location.search);
+  var next = q.get('next');
+  if (next && next.indexOf('/admin') === 0) document.getElementById('next').value = next;
+  var msg = document.getElementById('msg');
+  var locked = parseInt(q.get('locked') || '0', 10);
+  if (locked > 0) {
+    msg.className = 'msg err';
+    msg.textContent = 'Too many failed attempts. Try again in ' +
+      (locked >= 120 ? Math.ceil(locked / 60) + ' minutes.' : locked + ' seconds.');
+  } else if (q.get('error')) {
+    msg.className = 'msg err';
+    msg.textContent = 'Wrong username or password.';
+  } else if (q.get('logged_out')) {
+    msg.className = 'msg ok';
+    msg.textContent = 'You have been signed out.';
+  }
+})();
+</script>
+</body>
+</html>
