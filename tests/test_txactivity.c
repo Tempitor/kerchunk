@@ -347,6 +347,62 @@ void test_txactivity(void)
     }
     test_end();
 
+    /* 12. Accepted-over window: a fading station that the repeater has
+     *     accepted keeps its over across a 240 ms dropout. */
+    test_begin("txactivity: accepted over bridges a short dropout");
+    {
+        kerchunk_txactivity_t s;
+        kerchunk_txactivity_init(&s, 5, 12, 150, 1);    /* 100 / 240 ms */
+        kerchunk_txactivity_set_rx_silence(&s, 20);     /* 400 ms */
+        kerchunk_txactivity_tick(&s, 1, 0);              /* BEGIN */
+        s.accepted = 1;                                  /* RECEIVING */
+        test_assert(kerchunk_txactivity_active_silence_ticks(&s) == 20,
+                    "accepted window not in effect");
+        int b, e;
+        run_ticks(&s, 12, 0, 0, &b, &e);                 /* 240 ms fade */
+        test_assert(e == 0, "fade ended the over");
+        run_ticks(&s, 5, 1, 0, &b, &e);                  /* signal back */
+        test_assert(b == 0 && e == 0, "no new key-up expected");
+        run_ticks(&s, 20, 0, 0, &b, &e);                 /* real unkey */
+        test_assert(e == 1, "real unkey must still END after 400 ms");
+    }
+    test_end();
+
+    /* 13. Not accepted (short COS blip): short window still applies */
+    test_begin("txactivity: unaccepted key-up keeps short end silence");
+    {
+        kerchunk_txactivity_t s;
+        kerchunk_txactivity_init(&s, 5, 12, 150, 1);
+        kerchunk_txactivity_set_rx_silence(&s, 20);
+        kerchunk_txactivity_tick(&s, 1, 0);              /* BEGIN */
+        int b, e;
+        run_ticks(&s, 9, 1, 0, &b, &e);                  /* 200 ms pulse */
+        run_ticks(&s, 5, 0, 0, &b, &e);                  /* 100 ms gap */
+        test_assert(e == 1, "blip gap must END at 100 ms");
+    }
+    test_end();
+
+    /* 14. Accepted window is a minimum: a longer patient window wins,
+     *     and 0 leaves behaviour unchanged. */
+    test_begin("txactivity: end_silence_rx is a floor, 0 = off");
+    {
+        kerchunk_txactivity_t s;
+        kerchunk_txactivity_init(&s, 5, 50, 150, 1);
+        kerchunk_txactivity_set_rx_silence(&s, 20);
+        s.accepted = 1;
+        kerchunk_txactivity_tick(&s, 1, 1);              /* DTMF: patient */
+        test_assert(kerchunk_txactivity_active_silence_ticks(&s) == 50,
+                    "dtmf-patient window should win");
+        kerchunk_txactivity_t t;
+        kerchunk_txactivity_init(&t, 5, 12, 150, 1);
+        t.accepted = 1;
+        test_assert(kerchunk_txactivity_active_silence_ticks(&t) == 5,
+                    "default (off) must keep end_silence");
+        kerchunk_txactivity_set_rx_silence(&t, -3);
+        test_assert(t.end_silence_rx_ticks == 0, "negative clamps to 0");
+    }
+    test_end();
+
     /* 11. NULL-safe */
     test_begin("txactivity: NULL state is no-op");
     {
