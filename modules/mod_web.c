@@ -87,6 +87,7 @@ static char g_auth_password[128] = "";
  * Empty = that socket is off. It opens the audio socket and nothing else. */
 static char g_ptt_key[WEB_PTT_KEY_MAX_LEN + 1] = "";
 static int  g_app_opus_bitrate = 24000;   /* [web] app_opus_bitrate */
+static int  g_rx_timeout_s = 180;          /* [repeater] timeout_time, for app/dashboard countdowns */
 static char g_app_dir[256] = "";           /* [web] app_dir: phone app APKs */
 static OpusEncoder *g_app_enc;            /* shared: one encode per frame for all Opus sockets */
 static atomic_int   g_opus_ws_count;
@@ -3846,7 +3847,7 @@ static void publish_status_snapshot(void)
         "\"emergency\":%s,\"emergency_expires_at\":%lld,"
         "\"queue_depth\":%d,\"audio_listeners\":%d,"
         "\"audio_sample_rate\":%d,\"audio_bitrate_kbps\":%d,"
-        "\"registration_enabled\":%s}",
+        "\"registration_enabled\":%s,\"rx_timeout_s\":%d}",
         rx ? rx : "IDLE",
         tx ? tx : "TX_IDLE",
         cor ? "true" : "false",
@@ -3855,7 +3856,7 @@ static void publish_status_snapshot(void)
         em_exp,
         q, listeners,
         sr, sr * 16 / 1000,
-        g_registration_enabled ? "true" : "false");
+        g_registration_enabled ? "true" : "false", g_rx_timeout_s);
     if (n <= 0 || (size_t)n >= sizeof(payload)) return;
 
     g_core->sse_publish("status", payload, 0 /* public-safe */);
@@ -4095,6 +4096,8 @@ static int web_configure(const kerchunk_config_t *cfg)
     if (g_app_opus_bitrate < 6000) g_app_opus_bitrate = 6000;
     if (g_app_opus_bitrate > 128000) g_app_opus_bitrate = 128000;
     g_ptt_priority = kerchunk_config_get_int(cfg, "web", "ptt_priority", KERCHUNK_PRI_NORMAL);
+    g_rx_timeout_s = kerchunk_config_get_duration_ms(cfg, "repeater", "timeout_time", 180000) / 1000;
+    if (g_rx_timeout_s < 10) g_rx_timeout_s = 10;   /* mod_repeater's floor */
     v = kerchunk_config_get(cfg, "web", "app_dir");
     snprintf(g_app_dir, sizeof(g_app_dir), "%s", (v && *v) ? v : "");
 

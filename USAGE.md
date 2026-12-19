@@ -1103,6 +1103,10 @@ long random string (for example `openssl rand -hex 24`) and `ptt_enabled = on`.
   returns `{"version","file","size","sha256"}` for the newest
   `kerchunk-ptt-<x.y.z>.apk` there, and `GET /ptt/api/app/apk` downloads it.
   Copy each new build into that directory; the app offers it on connect.
+- Countdowns: the `status` snapshot carries `rx_timeout_s` ([repeater]
+  timeout_time), and the `cwid_updated` snapshot carries `last_id_epoch`
+  plus `next_fire_epoch` in both modes (on_call: the next periodic ID while
+  active, or the final ID during the tail; 0 when idle).
 
 #### Admin Dashboard
 

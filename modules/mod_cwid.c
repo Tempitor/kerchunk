@@ -76,6 +76,7 @@ static oc_state_t  g_oc_state  = OC_IDLE;
 static int g_oc_timer_id       = -1;  /* repeating timer (ACTIVE) or one-shot (TAIL) */
 static int g_cwid_tail_ms      = 0;   /* tail timer duration (0 = use cwid_interval) */
 static uint64_t g_last_id_ms   = 0;   /* monotonic ms of last queued CW ID (0 = never) */
+static uint64_t g_oc_due_ms    = 0;   /* on_call: monotonic ms the armed timer fires (0 = none) */
 static int g_initial_if_due    = 0;   /* [repeater] cwid_initial = if_due */
 static int g_min_call_ms       = 0;   /* [repeater] min_call (0 = off) */
 static int g_pending_initial   = 0;   /* g_pending came from a first key-up */
@@ -270,6 +271,18 @@ static void publish_cwid_snapshot(void)
         long delta_ms = (long)g_cwid_interval_ms -
                         (now_ms % (long)g_cwid_interval_ms);
         next_fire_epoch = (long long)(time(NULL) + (delta_ms + 999) / 1000);
+    } else if (g_mode == CWID_MODE_ON_CALL && g_oc_state != OC_IDLE && g_oc_due_ms) {
+        /* On-call: when the armed timer next fires (periodic ID while
+         * ACTIVE, final ID in TAIL). An ID that is pending goes out as
+         * soon as the channel clears, whatever this says. */
+        uint64_t now = cwid_now_ms();
+        long long left_s = g_oc_due_ms > now ? (long long)((g_oc_due_ms - now + 999) / 1000) : 0;
+        next_fire_epoch = (long long)time(NULL) + left_s;
+    }
+    long long last_id_epoch = 0;
+    if (g_last_id_ms) {
+        uint64_t now = cwid_now_ms();
+        last_id_epoch = (long long)time(NULL) - (long long)((now - g_last_id_ms) / 1000);
     }
 
     char json[768];
@@ -286,7 +299,8 @@ static void publish_cwid_snapshot(void)
         "\"quiet_end_hour\":%d,"
         "\"pending\":%s,"
         "\"on_call_state\":\"%s\","
-        "\"next_fire_epoch\":%lld}",
+        "\"next_fire_epoch\":%lld,"
+        "\"last_id_epoch\":%lld}",
         mode,
         g_callsign,
         g_frequency,
@@ -299,7 +313,8 @@ static void publish_cwid_snapshot(void)
         g_quiet_end,
         g_pending ? "true" : "false",
         oc_state,
-        next_fire_epoch);
+        next_fire_epoch,
+        last_id_epoch);
 
     g_core->sse_publish("cwid_updated", json, /*admin_only=*/0);
 }
@@ -424,13 +439,15 @@ static void oc_cancel_timer(void)
 static void oc_active_tick(void *ud)
 {
     (void)ud;
-    if (is_quiet_hour()) return;
+    g_oc_due_ms = cwid_now_ms() + (uint64_t)g_cwid_interval_ms;  /* repeating */
+    if (is_quiet_hour()) { publish_cwid_snapshot(); return; }
 
     if (!g_core->is_receiving() && !g_core->is_transmitting()) {
         send_cwid();
     } else {
         g_pending = 1;
         g_pending_initial = 0;   /* periodic ID: always required */
+        publish_cwid_snapshot();
     }
 }
 
@@ -441,9 +458,12 @@ static void oc_resume_tick(void *ud)
     (void)ud;
     g_oc_timer_id = -1;
     oc_active_tick(NULL);
-    if (g_oc_state == OC_ACTIVE && g_oc_timer_id < 0)
+    if (g_oc_state == OC_ACTIVE && g_oc_timer_id < 0) {
         g_oc_timer_id = g_core->timer_create(g_cwid_interval_ms, 1,
                                               oc_active_tick, NULL);
+        g_oc_due_ms = cwid_now_ms() + (uint64_t)g_cwid_interval_ms;
+        publish_cwid_snapshot();
+    }
 }
 
 /* One-shot timer fires during TAIL state — final ID then go idle */
@@ -456,6 +476,7 @@ static void oc_tail_expire(void *ud)
         send_cwid();
 
     g_oc_state = OC_IDLE;
+    g_oc_due_ms = 0;
     g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD, "on_call: TAIL→IDLE (final ID)");
     publish_cwid_snapshot();
 }
@@ -503,6 +524,7 @@ static void oc_enter_active(int from_idle)
     else
         g_oc_timer_id = g_core->timer_create(g_cwid_interval_ms, 1,
                                               oc_active_tick, NULL);
+    g_oc_due_ms = cwid_now_ms() + (uint64_t)first_ms;
     g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD, "on_call: →ACTIVE (%s, next ID due in %dms)",
                 from_idle ? (g_pending ? "initial, pending" : "initial, not due") :
                 g_pending ? "rekey, overdue" : "rekey",
@@ -518,6 +540,7 @@ static void oc_enter_tail(void)
 
     int tail_ms = g_cwid_tail_ms > 0 ? g_cwid_tail_ms : g_cwid_interval_ms;
     g_oc_timer_id = g_core->timer_create(tail_ms, 0, oc_tail_expire, NULL);
+    g_oc_due_ms = cwid_now_ms() + (uint64_t)tail_ms;
     g_core->log(KERCHUNK_LOG_DEBUG, LOG_MOD, "on_call: →TAIL (final ID in %dms)",
                 tail_ms);
     publish_cwid_snapshot();
