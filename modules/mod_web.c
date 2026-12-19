@@ -2668,7 +2668,7 @@ static void ws_handle_recent(struct mg_connection *c, struct mg_ws_message *wm)
  * just connected can show what was said before it joined. Kept in
  * memory only; written from the event thread, read on the mongoose
  * thread, hence the mutex. */
-#define TRANSCRIPT_MAX 50
+#define TRANSCRIPT_MAX 200
 typedef struct {
     time_t ts;
     char   caller[64];
@@ -2679,6 +2679,64 @@ static transcript_row_t g_tr[TRANSCRIPT_MAX];
 static int              g_tr_count;          /* total ever stored */
 static char             g_tr_caller[64];     /* caller of the current/last over */
 static pthread_mutex_t  g_tr_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char             g_tr_path[512];      /* [web] transcript_log; "" = memory only */
+static int              g_tr_loaded;
+
+/* One line per transcript: <epoch>\t<caller>\t<text>. Tabs and line
+ * breaks in caller/text become spaces so a line always parses back. */
+static void transcript_clean(char *s)
+{
+    for (; *s; s++) if (*s == '\t' || *s == '\n' || *s == '\r') *s = ' ';
+}
+
+static void transcript_row_put(time_t ts, const char *caller, const char *text)
+{
+    transcript_row_t *r = &g_tr[g_tr_count % TRANSCRIPT_MAX];
+    r->ts = ts;
+    snprintf(r->caller, sizeof(r->caller), "%s", caller);
+    snprintf(r->text, sizeof(r->text), "%s", text);
+    transcript_clean(r->caller);
+    transcript_clean(r->text);
+    g_tr_count++;
+}
+
+/* Fill the ring from the end of the log, once per process. Reads only the
+ * last 256 KB so a years-old log still loads instantly. */
+static void transcript_load(void)
+{
+    if (g_tr_loaded || !g_tr_path[0]) return;
+    g_tr_loaded = 1;
+    FILE *fp = fopen(g_tr_path, "r");
+    if (!fp) return;
+    long skip = 0;
+    if (fseek(fp, 0, SEEK_END) == 0) {
+        long size = ftell(fp);
+        if (size > 262144) skip = size - 262144;
+    }
+    fseek(fp, skip, SEEK_SET);
+    char line[1024];
+    if (skip > 0 && !fgets(line, sizeof(line), fp)) { fclose(fp); return; }  /* partial line */
+    int n = 0;
+    pthread_mutex_lock(&g_tr_mutex);
+    while (fgets(line, sizeof(line), fp)) {
+        size_t l = strlen(line);
+        while (l && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+        char *t1 = strchr(line, '\t');
+        if (!t1) continue;
+        char *t2 = strchr(t1 + 1, '\t');
+        if (!t2) continue;
+        *t1 = '\0'; *t2 = '\0';
+        long ts = atol(line);
+        if (ts <= 0 || !t2[1]) continue;
+        transcript_row_put((time_t)ts, t1 + 1, t2 + 1);
+        n++;
+    }
+    pthread_mutex_unlock(&g_tr_mutex);
+    fclose(fp);
+    if (n > 0)
+        g_core->log(KERCHUNK_LOG_INFO, LOG_MOD, "loaded %d transcripts from %s",
+                    n < TRANSCRIPT_MAX ? n : TRANSCRIPT_MAX, g_tr_path);
+}
 
 static void transcript_note_caller(const char *name)
 {
@@ -2691,11 +2749,15 @@ static void transcript_store(const char *text)
 {
     if (!text || !*text) return;
     pthread_mutex_lock(&g_tr_mutex);
-    transcript_row_t *r = &g_tr[g_tr_count % TRANSCRIPT_MAX];
-    r->ts = time(NULL);
-    snprintf(r->caller, sizeof(r->caller), "%s", g_tr_caller);
-    snprintf(r->text, sizeof(r->text), "%s", text);
-    g_tr_count++;
+    transcript_row_put(time(NULL), g_tr_caller, text);
+    const transcript_row_t *r = &g_tr[(g_tr_count - 1) % TRANSCRIPT_MAX];
+    if (g_tr_path[0]) {
+        FILE *fp = fopen(g_tr_path, "a");
+        if (fp) {
+            fprintf(fp, "%ld\t%s\t%s\n", (long)r->ts, r->caller, r->text);
+            fclose(fp);
+        }
+    }
     pthread_mutex_unlock(&g_tr_mutex);
 }
 
@@ -2708,7 +2770,7 @@ static void ws_handle_transcripts(struct mg_connection *c, struct mg_ws_message 
     if (max < 1) max = 1;
     if (max > TRANSCRIPT_MAX) max = TRANSCRIPT_MAX;
 
-    size_t cap = 65536;
+    size_t cap = 256 + (size_t)max * 1200;   /* worst case escaped row */
     char *buf = malloc(cap);
     if (!buf) return;
     size_t len = (size_t)snprintf(buf, cap, "{\"transcripts\":[");
@@ -4098,6 +4160,12 @@ static int web_configure(const kerchunk_config_t *cfg)
     g_ptt_priority = kerchunk_config_get_int(cfg, "web", "ptt_priority", KERCHUNK_PRI_NORMAL);
     g_rx_timeout_s = kerchunk_config_get_duration_ms(cfg, "repeater", "timeout_time", 180000) / 1000;
     if (g_rx_timeout_s < 10) g_rx_timeout_s = 10;   /* mod_repeater's floor */
+    /* Transcript log: default <cdr dir>/transcripts.log; "off" = memory only. */
+    v = kerchunk_config_get(cfg, "web", "transcript_log");
+    if (v && strcmp(v, "off") == 0) g_tr_path[0] = '\0';
+    else if (v && *v) snprintf(g_tr_path, sizeof(g_tr_path), "%s", v);
+    else snprintf(g_tr_path, sizeof(g_tr_path), "%s/transcripts.log", cdr_dir());
+    transcript_load();
     v = kerchunk_config_get(cfg, "web", "app_dir");
     snprintf(g_app_dir, sizeof(g_app_dir), "%s", (v && *v) ? v : "");
 
