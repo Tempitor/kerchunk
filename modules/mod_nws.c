@@ -353,6 +353,14 @@ static void announce_reminder(tracked_alert_t *a)
 
 static void announce_expired(tracked_alert_t *a)
 {
+    /* Only say "has expired" for alerts we actually put on the air,
+     * and only while unsolicited announcements are enabled. */
+    if (!g_auto_announce || a->last_announced == 0) {
+        g_core->log(KERCHUNK_LOG_INFO, LOG_MOD, "EXPIRED (silent): %s",
+                    a->event);
+        return;
+    }
+
     if (g_core->tts_speak) {
         char text[256];
         snprintf(text, sizeof(text), "The %s has expired.", a->event);
@@ -693,11 +701,18 @@ static void poll_timer_cb(void *ud)
 static void reannounce_timer_cb(void *ud)
 {
     (void)ud;
+    /* Reminders are unsolicited transmissions, same as the first
+     * announcement — honour auto_announce for both. */
+    if (!g_enabled || !g_auto_announce) return;
+
     time_t now = time(NULL);
     int reannounce_secs = g_reannounce_ms / 1000;
 
     for (int i = 0; i < MAX_ALERTS; i++) {
         if (!g_alerts[i].active) continue;
+        /* Never "remind" about an alert that was never announced
+         * (e.g. tracked while auto_announce was off). */
+        if (g_alerts[i].last_announced == 0) continue;
         if (difftime(now, g_alerts[i].last_announced) >= reannounce_secs)
             announce_reminder(&g_alerts[i]);
     }
