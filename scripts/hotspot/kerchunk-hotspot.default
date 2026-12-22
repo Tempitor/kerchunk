@@ -1,0 +1,19 @@
+# Settings for kerchunk-hotspot-watchdog (restart the service after editing:
+# sudo systemctl restart kerchunk-hotspot)
+
+# Wi-Fi interface and the NetworkManager hotspot profile name
+IFACE=wlan0
+HOTSPOT_CON=kerchunk-hotspot
+
+# Seconds without a normal Wi-Fi network before the hotspot starts
+DOWN_SECS=60
+
+# While the hotspot is on, how often (seconds) to look for the normal network
+RECHECK_SECS=300
+
+# How long (seconds) to try joining the normal network before the hotspot returns
+TRY_SECS=45
+
+# 1 = leave the hotspot when the normal network is seen, even with devices on it
+# 0 = only leave the hotspot when nothing is connected to it
+SWITCH_WITH_CLIENTS=1

@@ -1,0 +1,144 @@
+#!/bin/bash
+# kerchunk-hotspot-watchdog: bring up a local Wi-Fi hotspot when the Pi
+# loses its normal Wi-Fi network, and return to that network when it is back.
+#
+# Uses NetworkManager. The hotspot profile is created by
+# kerchunk-hotspot-setup.sh. Settings come from /etc/default/kerchunk-hotspot.
+#
+# Client mode:  if wlan0 has not been connected to a normal Wi-Fi profile for
+#               DOWN_SECS, start the hotspot.
+# Hotspot mode: every RECHECK_SECS, look for a known network. With nobody on
+#               the hotspot, drop it for up to TRY_SECS and let NetworkManager
+#               join a known network; if that fails, the hotspot comes back.
+#               With someone on the hotspot, only a scan is done, and the
+#               switch happens only if a known network is seen.
+
+IFACE=wlan0
+HOTSPOT_CON=kerchunk-hotspot
+CHECK_SECS=10
+DOWN_SECS=60
+RECHECK_SECS=300
+TRY_SECS=45
+# 1 = also leave the hotspot while devices are connected to it, when a known
+# network shows up in a scan (they are dropped). 0 = wait until it is empty.
+SWITCH_WITH_CLIENTS=1
+
+[ -r /etc/default/kerchunk-hotspot ] && . /etc/default/kerchunk-hotspot
+
+NMCLI=${NMCLI:-nmcli}
+IW=${IW:-iw}
+NOW=${NOW:-}
+
+log() { echo "$*"; }
+now() { if [ -n "$NOW" ]; then $NOW; else date +%s; fi; }
+
+# Prints the name of the connection active on $IFACE, or nothing.
+active_con() {
+    local state con
+    state=$($NMCLI -g GENERAL.STATE device show "$IFACE" 2>/dev/null)
+    con=$($NMCLI -g GENERAL.CONNECTION device show "$IFACE" 2>/dev/null)
+    case "$state" in
+        100*) echo "$con" ;;
+    esac
+}
+
+# Prints the SSIDs of saved Wi-Fi client profiles, one per line.
+known_ssids() {
+    local name type
+    $NMCLI -t -f NAME,TYPE connection show 2>/dev/null |
+    while IFS=: read -r name type; do
+        [ "$type" = "802-11-wireless" ] || continue
+        [ "$name" = "$HOTSPOT_CON" ] && continue
+        [ "$($NMCLI -g 802-11-wireless.mode connection show "$name" 2>/dev/null)" = "ap" ] && continue
+        $NMCLI -g 802-11-wireless.ssid connection show "$name" 2>/dev/null
+    done
+}
+
+known_network_visible() {
+    local seen ssid
+    seen=$($NMCLI -t -f SSID device wifi list ifname "$IFACE" --rescan yes 2>/dev/null)
+    [ -n "$seen" ] || return 1
+    while read -r ssid; do
+        [ -n "$ssid" ] || continue
+        printf '%s\n' "$seen" | grep -Fxq -- "$ssid" && return 0
+    done < <(known_ssids)
+    return 1
+}
+
+hotspot_clients() {
+    $IW dev "$IFACE" station dump 2>/dev/null | grep -c '^Station'
+}
+
+start_hotspot() {
+    log "no Wi-Fi network for ${DOWN_SECS}s, starting hotspot $HOTSPOT_CON"
+    $NMCLI -w 30 connection up "$HOTSPOT_CON" >/dev/null 2>&1 ||
+        log "could not start hotspot (will retry)"
+}
+
+# Drop the hotspot and let NetworkManager join a known network.
+# Returns 0 when a normal network came up; otherwise restarts the hotspot.
+try_client() {
+    log "trying to rejoin a known Wi-Fi network"
+    $NMCLI -w 15 connection down "$HOTSPOT_CON" >/dev/null 2>&1
+    $NMCLI -w "$TRY_SECS" device connect "$IFACE" >/dev/null 2>&1
+    local con
+    con=$(active_con)
+    if [ -n "$con" ] && [ "$con" != "$HOTSPOT_CON" ]; then
+        log "back on Wi-Fi network '$con', hotspot off"
+        return 0
+    fi
+    log "no known network joined, hotspot back on"
+    $NMCLI -w 30 connection up "$HOTSPOT_CON" >/dev/null 2>&1 ||
+        log "could not restart hotspot (will retry)"
+    return 1
+}
+
+# One pass of the state machine. Uses globals down_since and last_try.
+step() {
+    local t con
+    t=$(now)
+    con=$(active_con)
+
+    if [ "$con" = "$HOTSPOT_CON" ]; then
+        down_since=""
+        [ $((t - last_try)) -ge "$RECHECK_SECS" ] || return 0
+        last_try=$t
+        if [ "$(hotspot_clients)" -eq 0 ]; then
+            try_client
+        elif [ "$SWITCH_WITH_CLIENTS" = 1 ] && known_network_visible; then
+            log "known network seen while devices are on the hotspot"
+            try_client
+        fi
+        return 0
+    fi
+
+    if [ -n "$con" ]; then
+        down_since=""
+        return 0
+    fi
+
+    # Not connected to anything.
+    if [ -z "$down_since" ]; then
+        down_since=$t
+        log "Wi-Fi not connected, hotspot in ${DOWN_SECS}s unless it comes back"
+    fi
+    if [ $((t - down_since)) -ge "$DOWN_SECS" ]; then
+        start_hotspot
+        down_since=""
+        last_try=$(now)
+    fi
+}
+
+down_since=""
+last_try=0
+
+if [ "${1:-}" = "--once" ]; then
+    step
+    exit 0
+fi
+
+log "watching $IFACE (hotspot after ${DOWN_SECS}s down, recheck every ${RECHECK_SECS}s)"
+while :; do
+    step
+    sleep "$CHECK_SECS"
+done

@@ -1,0 +1,12 @@
+[Unit]
+Description=Backup Wi-Fi hotspot when the normal network is gone
+After=NetworkManager.service
+Requires=NetworkManager.service
+
+[Service]
+ExecStart=/usr/local/sbin/kerchunk-hotspot-watchdog
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
