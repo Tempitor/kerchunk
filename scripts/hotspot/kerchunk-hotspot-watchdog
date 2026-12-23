@@ -22,6 +22,8 @@ TRY_SECS=45
 # 1 = also leave the hotspot while devices are connected to it, when a known
 # network shows up in a scan (they are dropped). 0 = wait until it is empty.
 SWITCH_WITH_CLIENTS=1
+# Test mode: kerchunk-hotspot-test writes the end time (epoch seconds) here.
+TEST_FILE=/run/kerchunk-hotspot/test-until
 
 [ -r /etc/default/kerchunk-hotspot ] && . /etc/default/kerchunk-hotspot
 
@@ -93,11 +95,38 @@ try_client() {
     return 1
 }
 
+# Test mode: hotspot on until the time in $TEST_FILE, then back to normal.
+# Returns 0 when test mode handled this pass.
+test_step() {
+    local t=$1 con=$2 until
+    [ -r "$TEST_FILE" ] || return 1
+    until=$(cat "$TEST_FILE" 2>/dev/null)
+    case "$until" in ''|*[!0-9]*) until=0 ;; esac
+    if [ "$t" -lt "$until" ]; then
+        down_since=""
+        if [ "$con" != "$HOTSPOT_CON" ]; then
+            log "test mode: hotspot on for $(( (until - t + 59) / 60 )) min"
+            $NMCLI -w 30 connection up "$HOTSPOT_CON" >/dev/null 2>&1 ||
+                log "test mode: could not start hotspot (will retry)"
+        fi
+        return 0
+    fi
+    rm -f "$TEST_FILE"
+    log "test mode over"
+    if [ "$con" = "$HOTSPOT_CON" ]; then
+        last_try=$t
+        try_client
+    fi
+    return 0
+}
+
 # One pass of the state machine. Uses globals down_since and last_try.
 step() {
     local t con
     t=$(now)
     con=$(active_con)
+
+    test_step "$t" "$con" && return 0
 
     if [ "$con" = "$HOTSPOT_CON" ]; then
         down_since=""

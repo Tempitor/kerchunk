@@ -37,10 +37,15 @@ A single Wi-Fi chip can't scan well while it is an access point, so the
 ## Test it
 
 ```bash
-sudo nmcli connection down "<your Wi-Fi profile>"   # hotspot appears in ~1 min
+sudo kerchunk-hotspot-test 10      # hotspot on for 10 minutes (1-120)
+kerchunk-hotspot-test status       # what the Wi-Fi is doing, devices joined
+sudo kerchunk-hotspot-test off     # end early
 ```
 
-Within 5 minutes the Pi rejoins the normal network on its own.
+Within about 10 seconds the Pi leaves the normal Wi-Fi (an SSH session over it
+drops) and starts the hotspot. Join it and open `https://10.42.0.1:8080/admin/`
+or `ssh <user>@10.42.0.1`. When the time is up the Pi rejoins the normal Wi-Fi
+by itself; a reboot also ends the test (the end time is kept in /run).
 
 ## Remove
 

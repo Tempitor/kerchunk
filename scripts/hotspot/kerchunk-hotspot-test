@@ -1,0 +1,62 @@
+#!/bin/bash
+# Turn the backup hotspot on for a while to test it, even with the normal
+# Wi-Fi working. The Pi leaves the normal network for the test (one Wi-Fi
+# chip) and rejoins it by itself when the time is up.
+#
+#   sudo kerchunk-hotspot-test [minutes]   start or extend (default 10, max 120)
+#   sudo kerchunk-hotspot-test off         end the test now
+#   kerchunk-hotspot-test status           show what the Wi-Fi is doing
+
+TEST_FILE=/run/kerchunk-hotspot/test-until
+HOTSPOT_CON=kerchunk-hotspot
+IFACE=wlan0
+[ -r /etc/default/kerchunk-hotspot ] && . /etc/default/kerchunk-hotspot
+
+arg=${1:-10}
+
+status() {
+    local con until left
+    con=$(nmcli -g GENERAL.CONNECTION device show "$IFACE" 2>/dev/null)
+    echo "Wi-Fi: ${con:-not connected}"
+    if [ "$con" = "$HOTSPOT_CON" ]; then
+        echo "Hotspot SSID: $(nmcli -g 802-11-wireless.ssid connection show "$HOTSPOT_CON"), Pi at 10.42.0.1"
+        echo "Devices on the hotspot: $(iw dev "$IFACE" station dump 2>/dev/null | grep -c '^Station')"
+    fi
+    if [ -r "$TEST_FILE" ]; then
+        until=$(cat "$TEST_FILE"); left=$(( until - $(date +%s) ))
+        [ "$left" -gt 0 ] && echo "Test mode: $(( (left + 59) / 60 )) min left (ends $(date -d "@$until" +%H:%M))"
+    fi
+    systemctl is-active --quiet kerchunk-hotspot || echo "WARNING: the kerchunk-hotspot service is not running"
+}
+
+case "$arg" in
+    status) status; exit 0 ;;
+    off)
+        [ "$(id -u)" -eq 0 ] || { echo "run with sudo"; exit 1; }
+        [ -e "$TEST_FILE" ] || { echo "test mode is not on"; exit 0; }
+        echo 0 > "$TEST_FILE"
+        echo "Ending the test: the Pi rejoins the normal Wi-Fi within about a minute."
+        exit 0 ;;
+    *[!0-9]*|'')
+        sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
+
+[ "$(id -u)" -eq 0 ] || { echo "run with sudo"; exit 1; }
+systemctl is-active --quiet kerchunk-hotspot ||
+    { echo "the kerchunk-hotspot service is not running (run kerchunk-hotspot-setup.sh)"; exit 1; }
+[ "$arg" -ge 1 ] && [ "$arg" -le 120 ] || { echo "minutes: 1 to 120"; exit 1; }
+
+mkdir -p "$(dirname "$TEST_FILE")"
+until=$(( $(date +%s) + arg * 60 ))
+echo "$until" > "$TEST_FILE"
+ssid=$(nmcli -g 802-11-wireless.ssid connection show "$HOTSPOT_CON" 2>/dev/null)
+cat <<MSG
+Test mode until $(date -d "@$until" +%H:%M) ($arg min).
+Within about 10 seconds the Pi leaves your normal Wi-Fi (an SSH session over it
+will drop) and starts the hotspot "$ssid".
+  - Join "$ssid" on the phone or laptop.
+  - Dashboard: https://10.42.0.1:8080/admin/   SSH: ssh $(logname 2>/dev/null || echo you)@10.42.0.1
+  - The PTT app switches to its Backup server by itself.
+End early with: sudo kerchunk-hotspot-test off
+When the time is up the Pi rejoins the normal Wi-Fi by itself.
+MSG

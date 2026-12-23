@@ -19,7 +19,8 @@ if [ "${1:-}" = "--remove" ]; then
     systemctl disable --now kerchunk-hotspot.service 2>/dev/null || true
     nmcli connection delete "$CON" 2>/dev/null || true
     rm -f /etc/systemd/system/kerchunk-hotspot.service \
-          /usr/local/sbin/kerchunk-hotspot-watchdog
+          /usr/local/sbin/kerchunk-hotspot-watchdog \
+          /usr/local/sbin/kerchunk-hotspot-test
     systemctl daemon-reload
     echo "hotspot removed (kept /etc/default/kerchunk-hotspot)"
     exit 0
@@ -53,7 +54,7 @@ nmcli connection add type wifi ifname "$IFACE" con-name "$CON" \
     ipv6.method disabled >/dev/null
 echo "hotspot profile '$CON' created: SSID '$SSID', Pi at 10.42.0.1"
 
-install -m 755 "$HERE/kerchunk-hotspot-watchdog" /usr/local/sbin/
+install -m 755 "$HERE/kerchunk-hotspot-watchdog" "$HERE/kerchunk-hotspot-test" /usr/local/sbin/
 install -m 644 "$HERE/kerchunk-hotspot.service" /etc/systemd/system/
 [ -e /etc/default/kerchunk-hotspot ] ||
     install -m 644 "$HERE/kerchunk-hotspot.default" /etc/default/kerchunk-hotspot
@@ -61,3 +62,4 @@ systemctl daemon-reload
 systemctl enable kerchunk-hotspot.service >/dev/null
 systemctl restart kerchunk-hotspot.service
 echo "watchdog running: journalctl -u kerchunk-hotspot -f"
+echo "try it: sudo kerchunk-hotspot-test 10"
